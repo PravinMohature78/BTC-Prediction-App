@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import math
 import time
 import urllib.parse
@@ -83,6 +84,106 @@ class HistoricalBackfillJob:
         written = self.store.record_backfill_features(feature_rows)
         self.store.rebuild_session_hour_rates()
         return self._result(days, start_ts, now, markets, len(feature_rows), written, fetched_candles)
+
+    def run_from_store(
+        self,
+        *,
+        days: int = 30,
+        series: tuple[str, ...] = ("KXBTC15M", "KXBTCD"),
+        max_markets: int | None = None,
+        missing_only: bool = True,
+    ) -> dict[str, Any]:
+        days = max(1, min(90, int(days or 30)))
+        series = tuple(item for item in series if item in SERIES_HORIZONS) or ("KXBTC15M", "KXBTCD")
+        now = int(time.time())
+        bounds = self.store.historical_btc_candle_bounds()
+        candle_min = int(bounds.get("oldestTs") or 0)
+        candle_max = int(bounds.get("newestTs") or 0)
+        if not candle_min or not candle_max:
+            return self._stored_result(days, now - days * 86400, now, [], 0, 0, "no-cached-btc-candles")
+        start_ts = max(now - days * 86400, candle_min + 2 * 3600)
+        end_ts = min(now, candle_max)
+        self._status({
+            "phase": "loading-stored-kalshi-markets",
+            "days": days,
+            "series": list(series),
+            "startTs": start_ts,
+            "endTs": end_ts,
+            "missingOnly": missing_only,
+        })
+        stored_rows = self.store.historical_markets_for_feature_backfill(
+            start_ts,
+            end_ts,
+            series=series,
+            missing_only=missing_only,
+            limit=max_markets,
+        )
+        markets = [self._market_from_stored_row(row) for row in stored_rows]
+        markets = self._dedupe_markets([market for market in markets if market is not None])
+        if not markets:
+            return self._stored_result(days, start_ts, end_ts, [], 0, 0, "no-stored-markets-needing-features")
+        candle_start = min(m.close_ts - (m.horizon_minutes + 120) * 60 for m in markets)
+        candle_end = max(m.close_ts + 60 for m in markets)
+        self._status({
+            "phase": "loading-stored-btc-candles",
+            "markets": len(markets),
+            "startTs": candle_start,
+            "endTs": candle_end,
+        })
+        candles = self._load_cached_btc_candles(candle_start, candle_end)
+        self._status({"phase": "building-stored-feature-rows", "markets": len(markets), "candles": len(candles)})
+        feature_rows = self._feature_rows_fast(markets, candles)
+        written = self.store.record_backfill_features(feature_rows)
+        self.store.rebuild_session_hour_rates()
+        return self._stored_result(days, start_ts, end_ts, markets, len(feature_rows), written, "stored-sqlite")
+
+    def _market_from_stored_row(self, row: dict[str, Any]) -> BackfillMarket | None:
+        series_ticker = str(row.get("seriesTicker") or "").upper()
+        if series_ticker not in SERIES_HORIZONS:
+            return None
+        close_ts = _int(row.get("closeTs")) or _parse_ts(row.get("closeTime"))
+        actual = _int(row.get("actual"))
+        ticker = str(row.get("ticker") or "").upper()
+        if close_ts is None or actual not in (0, 1) or not ticker:
+            return None
+        market = dict(row.get("payload") or {})
+        market.setdefault("ticker", ticker)
+        market.setdefault("event_ticker", row.get("eventTicker") or "")
+        market.setdefault("series_ticker", series_ticker)
+        market.setdefault("title", row.get("title") or "")
+        market.setdefault("close_time", row.get("closeTime") or "")
+        market.setdefault("status", row.get("kalshiStatus") or "")
+        market.setdefault("result", str(row.get("kalshiResult") or row.get("actualLabel") or "").lower())
+        strike = _float(row.get("strike"))
+        return BackfillMarket(
+            ticker=ticker,
+            event_ticker=str(row.get("eventTicker") or market.get("event_ticker") or "").upper(),
+            series_ticker=series_ticker,
+            horizon_minutes=SERIES_HORIZONS[series_ticker],
+            close_ts=int(close_ts),
+            close_time=str(row.get("closeTime") or market.get("close_time") or ""),
+            strike=strike,
+            strike_label=str(row.get("strikeLabel") or _strike_label(market, strike)),
+            actual=int(actual),
+            market=market,
+        )
+
+    def _load_cached_btc_candles(self, start_ts: int, end_ts: int) -> list[BtcMinuteCandle]:
+        rows = self.store.historical_btc_candles(_minute_floor(start_ts), _minute_floor(end_ts))
+        candles = [
+            BtcMinuteCandle(
+                ts=int(row["ts"]),
+                open=_float(row.get("open")),
+                high=_float(row.get("high")),
+                low=_float(row.get("low")),
+                close=float(row.get("close") or 0.0),
+                volume=_float(row.get("volume")) or 0.0,
+            )
+            for row in rows
+            if _float(row.get("close")) is not None and float(row.get("close") or 0.0) > 0
+        ]
+        candles.sort(key=lambda candle: candle.ts)
+        return candles
 
     def _collect_markets(
         self,
@@ -246,6 +347,135 @@ class HistoricalBackfillJob:
             },
         }
 
+    def _feature_rows_fast(self, markets: list[BackfillMarket], candles: list[BtcMinuteCandle]) -> list[dict[str, Any]]:
+        candles = [c for c in candles if c.close > 0]
+        candles.sort(key=lambda candle: candle.ts)
+        if len(candles) < 20:
+            return []
+        candle_ts = [c.ts for c in candles]
+        context_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
+        rows: list[dict[str, Any]] = []
+        for market in markets:
+            prediction_ts = market.close_ts - market.horizon_minutes * 60
+            cache_key = (prediction_ts, market.close_ts)
+            context = context_cache.get(cache_key)
+            if cache_key not in context_cache:
+                context = self._feature_context(candles, candle_ts, prediction_ts, market.close_ts)
+                context_cache[cache_key] = context
+            if not context:
+                continue
+            price_distance = None
+            if market.strike is not None and context["btcPrediction"] > 0:
+                price_distance = (market.strike - context["btcPrediction"]) / context["btcPrediction"] * 100.0
+            rows.append({
+                "ticker": market.ticker,
+                "eventTicker": market.event_ticker,
+                "seriesTicker": market.series_ticker,
+                "horizonMinutes": market.horizon_minutes,
+                "closeTs": market.close_ts,
+                "predictionTs": prediction_ts,
+                "strike": market.strike,
+                "strikeLabel": market.strike_label,
+                "actual": market.actual,
+                "actualLabel": "YES" if market.actual == 1 else "NO",
+                "btcPrediction": context["btcPrediction"],
+                "btcClose": context.get("btcClose"),
+                "priceDistancePct": price_distance,
+                "return1m": context.get("return1m"),
+                "return5m": context.get("return5m"),
+                "return15m": context.get("return15m"),
+                "return60m": context.get("return60m"),
+                "realizedVol15m": context.get("realizedVol15m"),
+                "realizedVol60m": context.get("realizedVol60m"),
+                "rsi14": context.get("rsi14"),
+                "macdHist": context.get("macdHist"),
+                "bollingerB": context.get("bollingerB"),
+                "vwapDeviationPct": context.get("vwapDeviationPct"),
+                "volumeSpikeMultiplier": context.get("volumeSpikeMultiplier"),
+                "candleSamples": context.get("candleSamples"),
+                "source": "stored-kalshi-btc-candle-backfill",
+                "payload": {
+                    "kalshiMarket": market.market,
+                    "indicatorSource": context.get("indicatorSource"),
+                    "leakageGuard": "features use candles at or before prediction_ts only",
+                },
+            })
+        return rows
+
+    def _feature_context(
+        self,
+        candles: list[BtcMinuteCandle],
+        candle_ts: list[int],
+        prediction_ts: int,
+        close_ts: int,
+    ) -> dict[str, Any] | None:
+        pred_idx = bisect.bisect_right(candle_ts, prediction_ts) - 1
+        if pred_idx < 19:
+            return None
+        close_idx = bisect.bisect_right(candle_ts, close_ts) - 1
+        btc_prediction = candles[pred_idx].close
+        if btc_prediction <= 0:
+            return None
+        btc_close = candles[close_idx].close if close_idx >= 0 else None
+        indicator_window = candles[max(0, pred_idx - 179):pred_idx + 1]
+        indicators = btc_indicator_snapshot(indicator_window, source="stored-historical-btc-1m")
+        volume_spike = indicators.get("volumeSpike") if isinstance(indicators.get("volumeSpike"), dict) else {}
+        return {
+            "btcPrediction": btc_prediction,
+            "btcClose": btc_close,
+            "return1m": self._fast_log_return(candles, candle_ts, prediction_ts, 60),
+            "return5m": self._fast_log_return(candles, candle_ts, prediction_ts, 5 * 60),
+            "return15m": self._fast_log_return(candles, candle_ts, prediction_ts, 15 * 60),
+            "return60m": self._fast_log_return(candles, candle_ts, prediction_ts, 60 * 60),
+            "realizedVol15m": self._fast_realized_vol(candles, candle_ts, prediction_ts, 15 * 60),
+            "realizedVol60m": self._fast_realized_vol(candles, candle_ts, prediction_ts, 60 * 60),
+            "rsi14": indicators.get("rsi14"),
+            "macdHist": indicators.get("macdHist"),
+            "bollingerB": indicators.get("bollingerB"),
+            "vwapDeviationPct": indicators.get("vwapDeviationPct"),
+            "volumeSpikeMultiplier": volume_spike.get("multiplier"),
+            "candleSamples": len(indicator_window),
+            "indicatorSource": indicators.get("source"),
+        }
+
+    @staticmethod
+    def _fast_log_return(
+        candles: list[BtcMinuteCandle],
+        candle_ts: list[int],
+        now_ts: int,
+        lookback_seconds: int,
+    ) -> float | None:
+        latest_idx = bisect.bisect_right(candle_ts, now_ts) - 1
+        previous_idx = bisect.bisect_right(candle_ts, now_ts - lookback_seconds) - 1
+        if latest_idx < 0 or previous_idx < 0:
+            return None
+        latest = candles[latest_idx]
+        previous = candles[previous_idx]
+        if latest.close <= 0 or previous.close <= 0:
+            return None
+        return math.log(latest.close / previous.close)
+
+    @staticmethod
+    def _fast_realized_vol(
+        candles: list[BtcMinuteCandle],
+        candle_ts: list[int],
+        now_ts: int,
+        lookback_seconds: int,
+    ) -> float | None:
+        start_idx = bisect.bisect_left(candle_ts, now_ts - lookback_seconds)
+        end_idx = bisect.bisect_right(candle_ts, now_ts)
+        window = candles[start_idx:end_idx]
+        if len(window) < 3:
+            return None
+        returns = [
+            math.log(window[i].close / window[i - 1].close)
+            for i in range(1, len(window))
+            if window[i - 1].close > 0 and window[i].close > 0
+        ]
+        if not returns:
+            return None
+        return math.sqrt(sum(value * value for value in returns) / len(returns))
+
     def _outcome_row(self, market: BackfillMarket) -> dict[str, Any]:
         return {
             "ticker": market.ticker,
@@ -292,6 +522,42 @@ class HistoricalBackfillJob:
             "featureRowsWritten": written,
             "btcCandlesFetched": fetched_candles,
             "series": series_summary,
+            "storedFeatureStats": stats,
+            "updatedAt": int(time.time()),
+        }
+        self._status({"phase": "complete", **payload})
+        return payload
+
+    def _stored_result(
+        self,
+        days: int,
+        start_ts: int,
+        end_ts: int,
+        markets: list[BackfillMarket],
+        feature_rows: int,
+        written: int,
+        source: str,
+    ) -> dict[str, Any]:
+        stats = self.store.backfill_feature_stats()
+        by_series: dict[str, dict[str, Any]] = {}
+        for market in markets:
+            item = by_series.setdefault(market.series_ticker, {"events": set(), "markets": 0})
+            item["events"].add(market.event_ticker)
+            item["markets"] += 1
+        payload = {
+            "ok": True,
+            "source": source,
+            "daysRequested": days,
+            "startTs": start_ts,
+            "endTs": end_ts,
+            "marketsFound": len(markets),
+            "featureRowsBuilt": feature_rows,
+            "featureRowsWritten": written,
+            "btcCandlesFetched": 0,
+            "series": {
+                key: {"events": len(value["events"]), "markets": value["markets"]}
+                for key, value in by_series.items()
+            },
             "storedFeatureStats": stats,
             "updatedAt": int(time.time()),
         }
@@ -372,6 +638,9 @@ def main() -> None:
     parser.add_argument("--days", type=int, default=30, help="History window to backfill. Clamped to 1-90 days.")
     parser.add_argument("--series", default="KXBTC15M,KXBTCD", help="Comma-separated Kalshi series tickers.")
     parser.add_argument("--max-events-per-series", type=int, default=None, help="Optional safety limit while testing.")
+    parser.add_argument("--from-store", action="store_true", help="Build feature rows from stored SQLite Kalshi markets and BTC candles without network calls.")
+    parser.add_argument("--include-existing", action="store_true", help="Rebuild rows even when historical_backfill_features already has that ticker.")
+    parser.add_argument("--max-markets", type=int, default=None, help="Optional max stored markets to convert when --from-store is used.")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -382,11 +651,20 @@ def main() -> None:
         print(status)
 
     job = HistoricalBackfillJob(client, store, status_callback=report)
-    result = job.run(
-        days=args.days,
-        series=tuple(item.strip().upper() for item in args.series.split(",") if item.strip()),
-        max_events_per_series=args.max_events_per_series,
-    )
+    series = tuple(item.strip().upper() for item in args.series.split(",") if item.strip())
+    if args.from_store:
+        result = job.run_from_store(
+            days=args.days,
+            series=series,
+            max_markets=args.max_markets,
+            missing_only=not args.include_existing,
+        )
+    else:
+        result = job.run(
+            days=args.days,
+            series=series,
+            max_events_per_series=args.max_events_per_series,
+        )
     print(result)
 
 

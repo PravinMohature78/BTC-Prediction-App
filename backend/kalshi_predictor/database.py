@@ -179,6 +179,86 @@ class TenDayStore:
             for row in rows
         ]
 
+    def historical_btc_candle_bounds(self) -> dict[str, int | None]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS rows, MIN(ts) AS oldest_ts, MAX(ts) AS newest_ts
+                FROM historical_btc_candles
+                WHERE close IS NOT NULL AND close > 0
+                """
+            ).fetchone()
+        return {
+            "rows": int(row["rows"] or 0),
+            "oldestTs": self._int(row["oldest_ts"]),
+            "newestTs": self._int(row["newest_ts"]),
+        }
+
+    def historical_markets_for_feature_backfill(
+        self,
+        start_ts: int,
+        end_ts: int,
+        *,
+        series: tuple[str, ...] = ("KXBTC15M", "KXBTCD"),
+        missing_only: bool = True,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_series = tuple(str(item).strip().upper() for item in series if str(item).strip()) or ("KXBTC15M", "KXBTCD")
+        placeholders = ",".join("?" for _ in clean_series)
+        missing_clause = "AND f.ticker IS NULL" if missing_only else ""
+        limit_clause = "LIMIT ?" if limit is not None and int(limit) > 0 else ""
+        params: list[Any] = [*clean_series, int(start_ts), int(end_ts)]
+        if limit_clause:
+            params.append(int(limit or 0))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    h.ticker,
+                    h.event_ticker,
+                    h.series_ticker,
+                    h.title,
+                    h.close_time,
+                    CAST(strftime('%s', h.close_time) AS INTEGER) AS close_ts,
+                    h.strike,
+                    h.strike_label,
+                    h.actual,
+                    h.actual_label,
+                    h.kalshi_status,
+                    h.kalshi_result,
+                    h.payload_json
+                FROM historical_kalshi_markets h
+                LEFT JOIN historical_backfill_features f ON f.ticker = h.ticker
+                WHERE h.series_ticker IN ({placeholders})
+                  AND h.actual IN (0, 1)
+                  AND CAST(strftime('%s', h.close_time) AS INTEGER) >= ?
+                  AND CAST(strftime('%s', h.close_time) AS INTEGER) <= ?
+                  {missing_clause}
+                ORDER BY close_ts, h.series_ticker, h.ticker
+                {limit_clause}
+                """,
+                tuple(params),
+            ).fetchall()
+        output = []
+        for row in rows:
+            payload = self._loads(row["payload_json"])
+            output.append({
+                "ticker": row["ticker"] or "",
+                "eventTicker": row["event_ticker"] or "",
+                "seriesTicker": row["series_ticker"] or "",
+                "title": row["title"] or "",
+                "closeTime": row["close_time"] or "",
+                "closeTs": self._int(row["close_ts"]),
+                "strike": self._float(row["strike"]),
+                "strikeLabel": row["strike_label"] or "",
+                "actual": self._int(row["actual"]),
+                "actualLabel": row["actual_label"] or "",
+                "kalshiStatus": row["kalshi_status"] or "",
+                "kalshiResult": row["kalshi_result"] or "",
+                "payload": payload if isinstance(payload, dict) else {},
+            })
+        return output
+
     def record_historical_btc_candles(self, rows: list[dict[str, Any]]) -> int:
         if not rows:
             return 0
@@ -830,6 +910,7 @@ class TenDayStore:
                 CREATE INDEX IF NOT EXISTS idx_contract_quotes_ticker ON contract_quotes(ticker);
                 CREATE INDEX IF NOT EXISTS idx_historical_series ON historical_kalshi_markets(series_ticker, updated_at);
                 CREATE INDEX IF NOT EXISTS idx_backfill_series_prediction ON historical_backfill_features(series_ticker, prediction_ts);
+                CREATE INDEX IF NOT EXISTS idx_backfill_horizon_distance ON historical_backfill_features(horizon_minutes, price_distance_pct, prediction_ts);
                 """
             )
 

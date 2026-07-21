@@ -62,6 +62,46 @@ class HistoricalBackfillTests(unittest.TestCase):
         self.assertEqual(stats["yesCount"], 1)
         self.assertEqual(stats["bySeries"][0]["seriesTicker"], "KXBTC15M")
 
+    def test_stored_history_builds_backfill_features_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TenDayStore(Path(tmp) / "test.sqlite3", retention_days=30)
+            close_ts = int(time.time()) - 600
+            start_ts = close_ts - 4 * 3600
+            candles = []
+            for i in range(245):
+                ts = start_ts + i * 60
+                price = 100.0 + i * 0.1
+                candles.append({
+                    "ts": ts,
+                    "open": price,
+                    "high": price + 0.2,
+                    "low": price - 0.2,
+                    "close": price,
+                    "volume": 10.0,
+                    "source": "unit-test",
+                })
+            store.record_historical_btc_candles(candles)
+            store.record_historical_outcomes([{
+                "ticker": "KXBTC15M-STORED-TEST",
+                "eventTicker": "KXBTC15M-STORED",
+                "seriesTicker": "KXBTC15M",
+                "title": "Stored test",
+                "closeTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(close_ts)),
+                "strike": 110.0,
+                "strikeLabel": "Target Price: $110.00",
+                "actual": 1,
+                "actualLabel": "YES",
+                "kalshiStatus": "finalized",
+                "kalshiResult": "yes",
+                "payload": {"ticker": "KXBTC15M-STORED-TEST"},
+            }])
+            result = HistoricalBackfillJob(None, store).run_from_store(days=2, series=("KXBTC15M",))  # type: ignore[arg-type]
+            stats = store.backfill_feature_stats()
+
+        self.assertEqual(result["featureRowsWritten"], 1)
+        self.assertEqual(stats["rows"], 1)
+        self.assertEqual(stats["bySeries"][0]["seriesTicker"], "KXBTC15M")
+
 
 if __name__ == "__main__":
     unittest.main()
