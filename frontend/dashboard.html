@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kalshi BTC Model Dashboard</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css" />
+    <link rel="stylesheet" href="./styles.css?v=20260717-01" />
+  </head>
+  <body data-page="dashboard">
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">Kalshi live crypto charts model</p>
+          <h1>Model dashboard</h1>
+        </div>
+        <div class="top-actions">
+          <nav class="page-nav" aria-label="Primary">
+            <a href="/">Prediction</a>
+            <a class="active" href="/dashboard">Dashboard</a>
+            <a href="/ask">Ask</a>
+          </nav>
+          <button id="databaseButton" type="button"><i class="ti ti-database"></i> Database</button>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </section>
+
+      <section class="database-panel" id="databasePanel" hidden>
+        <div class="panel-head">
+          <div>
+            <span>SQLite store</span>
+            <h2>10-day model database</h2>
+          </div>
+          <small id="databaseUpdated">--</small>
+        </div>
+        <div class="metric-grid database-grid">
+          <div>
+            <span>Database file</span>
+            <strong id="databasePath">--</strong>
+          </div>
+          <div>
+            <span>File size</span>
+            <strong id="databaseSize">--</strong>
+          </div>
+          <div>
+            <span>Retention</span>
+            <strong id="databaseRetention">--</strong>
+          </div>
+          <div>
+            <span>Total rows</span>
+            <strong id="databaseRows">--</strong>
+          </div>
+        </div>
+        <div class="history-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Table</th>
+                <th>Rows</th>
+                <th>Oldest</th>
+                <th>Newest</th>
+              </tr>
+            </thead>
+            <tbody id="databaseTableRows">
+              <tr><td colspan="4">Open database stats to load table counts.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="performance-panel">
+        <div class="panel-head">
+          <div>
+            <span>Model performance</span>
+            <h2 id="dashboardModeTitle">15 minute dashboard</h2>
+            <p id="dashboardModeSubtitle" class="panel-subtitle">Only 15 minute predictions, hit ratio, and rows are shown.</p>
+          </div>
+          <div class="panel-status">
+            <strong id="dashboardModeBadge">15m only</strong>
+            <small id="performanceUpdated">--</small>
+          </div>
+        </div>
+        <div class="metric-grid horizon-hit-metrics">
+          <div id="horizonMetric15">
+            <span>15m hit ratio</span>
+            <strong id="perf15HitRate">--</strong>
+            <small id="perf15Meta">Resolved -- · Brier --</small>
+          </div>
+          <div id="horizonMetric60">
+            <span>60m hit ratio</span>
+            <strong id="perf60HitRate">--</strong>
+            <small id="perf60Meta">Resolved -- · Brier --</small>
+          </div>
+        </div>
+        <div class="metric-grid">
+          <div>
+            <span>Resolved</span>
+            <strong id="perfResolved">--</strong>
+          </div>
+          <div>
+            <span>First-call hit rate</span>
+            <small id="perfHitRateScope">All dashboard rows</small>
+            <strong id="perfHitRate">--</strong>
+          </div>
+          <div>
+            <span>Brier score</span>
+            <strong id="perfBrier">--</strong>
+          </div>
+          <div>
+            <span>Pending</span>
+            <strong id="perfPending">--</strong>
+          </div>
+        </div>
+        <div class="horizon-grid">
+          <div id="perf15">15m --</div>
+          <div id="perf60">1h --</div>
+          <div id="perfVolQuiet">Quiet vol --</div>
+          <div id="perfVolNormal">Normal vol --</div>
+          <div id="perfVolHigh">High vol --</div>
+          <div id="perfBets">Bets --</div>
+          <div id="perfWorker">Background sync --</div>
+        </div>
+        <div class="dashboard-filters" aria-label="Dashboard filters">
+          <label>
+            <span>Horizon</span>
+            <select id="dashboardHorizon">
+              <option value="15" selected>15 minute</option>
+              <option value="60">60 minute</option>
+            </select>
+          </label>
+          <label>
+            <span>Volatility</span>
+            <select id="dashboardVolatility">
+              <option value="all">All</option>
+              <option value="quiet">Quiet</option>
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </label>
+          <label>
+            <span>Status</span>
+            <select id="dashboardStatus">
+              <option value="all">All</option>
+              <option value="resolved">Resolved</option>
+              <option value="pending">Pending</option>
+              <option value="correct">Correct</option>
+              <option value="miss">Miss</option>
+            </select>
+          </label>
+          <label>
+            <span>Call</span>
+            <select id="dashboardCall">
+              <option value="all">All</option>
+              <option value="BET">BET only</option>
+              <option value="PASS">PASS only</option>
+              <option value="VALUE">Old WATCH rows</option>
+              <option value="YES">YES side</option>
+              <option value="NO">NO side</option>
+            </select>
+          </label>
+          <label>
+            <span>Date from</span>
+            <input id="dashboardDateFrom" type="date" />
+          </label>
+          <label>
+            <span>Date to</span>
+            <input id="dashboardDateTo" type="date" />
+          </label>
+          <label>
+            <span>Time from</span>
+            <input id="dashboardTimeFrom" type="time" />
+          </label>
+          <label>
+            <span>Time to</span>
+            <input id="dashboardTimeTo" type="time" />
+          </label>
+          <label class="search-filter">
+            <span>Search</span>
+            <input id="dashboardSearch" type="search" placeholder="Ticker, strike, title" />
+          </label>
+          <small id="dashboardFilterCount">--</small>
+        </div>
+        <div class="dashboard-pagination" aria-label="Dashboard result pages">
+          <button id="dashboardPrevPage" type="button">Previous</button>
+          <span id="dashboardPageInfo">Page 1</span>
+          <button id="dashboardNextPage" type="button">Next</button>
+        </div>
+        <div class="history-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Horizon</th>
+                <th>Event / strike</th>
+                <th>First event call</th>
+                <th>Updated diagnostic</th>
+                <th>Trade decision</th>
+                <th>Changed since first call</th>
+                <th>Event result</th>
+                <th>Trade result</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="performanceRows">
+              <tr><td colspan="10">Waiting for model history...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="./app.js?v=20260717-01"></script>
+  </body>
+</html>

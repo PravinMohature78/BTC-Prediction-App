@@ -1,0 +1,10 @@
+services:
+  kalshi-btc-predictor:
+    build: .
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/cache:/app/data/cache
+    restart: unless-stopped

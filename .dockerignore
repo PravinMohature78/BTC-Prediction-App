@@ -1,0 +1,7 @@
+.git
+__pycache__
+.pycache
+*.pyc
+.DS_Store
+data/cache/*
+!data/cache/.gitkeep

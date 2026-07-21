@@ -1,0 +1,19 @@
+services:
+  kalshi-btc-predictor:
+    build: .
+    env_file:
+      - .env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8080
+      ACCESS_USERNAME: ${ACCESS_USERNAME:-admin}
+      ACCESS_PASSWORD: ${ACCESS_PASSWORD:?Set ACCESS_PASSWORD before public deployment}
+      BACKGROUND_COLLECTOR_ENABLED: "true"
+    ports:
+      - "${APP_PUBLIC_PORT:-8080}:8080"
+    volumes:
+      - kalshi-btc-cache:/app/data/cache
+    restart: unless-stopped
+
+volumes:
+  kalshi-btc-cache:

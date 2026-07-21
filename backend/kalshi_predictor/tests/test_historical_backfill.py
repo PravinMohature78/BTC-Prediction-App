@@ -1,0 +1,67 @@
+import math
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from backend.kalshi_predictor.database import TenDayStore
+from backend.kalshi_predictor.features import BtcMinuteCandle
+from backend.kalshi_predictor.historical_backfill import BackfillMarket, HistoricalBackfillJob
+
+
+class HistoricalBackfillTests(unittest.TestCase):
+    def test_feature_row_uses_only_candles_before_prediction_time(self) -> None:
+        close_ts = 10_000
+        market = BackfillMarket(
+            ticker="KXBTC15M-TEST",
+            event_ticker="KXBTC15M-EVENT",
+            series_ticker="KXBTC15M",
+            horizon_minutes=15,
+            close_ts=close_ts,
+            close_time="2026-07-01T00:00:00Z",
+            strike=100.0,
+            strike_label="$100",
+            actual=1,
+            market={"ticker": "KXBTC15M-TEST"},
+        )
+        prediction_ts = close_ts - 15 * 60
+        candles = [
+            BtcMinuteCandle(ts=prediction_ts - (40 - i) * 60, open=90 + i, high=91 + i, low=89 + i, close=90 + i, volume=10)
+            for i in range(41)
+        ]
+        candles.append(BtcMinuteCandle(ts=close_ts, open=500, high=500, low=500, close=500, volume=10))
+        row = HistoricalBackfillJob(None, None)._feature_row(market, candles)  # type: ignore[arg-type]
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["btcPrediction"], 130)
+        self.assertEqual(row["btcClose"], 500)
+        self.assertNotEqual(row["btcPrediction"], row["btcClose"])
+        self.assertLess(row["priceDistancePct"], 0)
+
+    def test_store_records_backfill_feature_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TenDayStore(Path(tmp) / "test.sqlite3", retention_days=30)
+            now = int(time.time())
+            written = store.record_backfill_features([{
+                "ticker": "TEST-TICKER",
+                "eventTicker": "TEST-EVENT",
+                "seriesTicker": "KXBTC15M",
+                "horizonMinutes": 15,
+                "closeTs": now,
+                "predictionTs": now - 900,
+                "actual": 1,
+                "actualLabel": "YES",
+                "btcPrediction": 100.0,
+                "btcClose": 101.0,
+                "return1m": math.log(101 / 100),
+                "candleSamples": 30,
+            }])
+            stats = store.backfill_feature_stats()
+        self.assertEqual(written, 1)
+        self.assertEqual(stats["rows"], 1)
+        self.assertEqual(stats["yesCount"], 1)
+        self.assertEqual(stats["bySeries"][0]["seriesTicker"], "KXBTC15M")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kalshi BTC Event Predictor</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css" />
+    <link rel="stylesheet" href="./styles.css?v=20260713-04" />
+  </head>
+  <body data-page="prediction">
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">Kalshi live crypto charts model</p>
+          <h1>BTC event prediction</h1>
+        </div>
+        <div class="top-actions">
+          <nav class="page-nav" aria-label="Primary">
+            <a class="active" href="/">Prediction</a>
+            <a href="/dashboard">Dashboard</a>
+            <a href="/ask">Ask</a>
+          </nav>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </section>
+
+      <section class="status-grid">
+        <div>
+          <span>Selected market</span>
+          <strong id="marketTitle">Loading...</strong>
+        </div>
+        <div>
+          <span>BTC spot</span>
+          <strong id="btcSpot">--</strong>
+        </div>
+        <div>
+          <span>Mode</span>
+          <strong id="mode">--</strong>
+        </div>
+        <div>
+          <span>Generated</span>
+          <strong id="generated">--</strong>
+        </div>
+      </section>
+
+      <section class="recommendation-grid">
+        <article class="recommendation" id="recommendation15">
+          <div>
+            <span>15 minute trade recommendation</span>
+            <strong id="recommendationAction15">--</strong>
+            <p id="recommendationDetail15">Waiting for 15m signal...</p>
+          </div>
+          <i class="ti ti-clock"></i>
+        </article>
+        <article class="recommendation" id="recommendation60">
+          <div>
+            <span>60 minute trade recommendation</span>
+            <strong id="recommendationAction60">--</strong>
+            <p id="recommendationDetail60">Waiting for 60m signal...</p>
+          </div>
+          <i class="ti ti-stack-2"></i>
+        </article>
+      </section>
+
+      <section class="model-output-panel">
+        <div class="panel-head">
+          <div>
+            <span>Prediction model output</span>
+            <h2>First call vs live diagnostic</h2>
+          </div>
+          <small>Trade decision uses the first locked call; live diagnostics are not buy signals</small>
+        </div>
+        <div class="model-output-grid">
+          <article class="model-output-card">
+            <div class="model-output-title">
+              <span>15 minute first event call</span>
+              <strong id="modelOutput15Call">--</strong>
+            </div>
+            <dl>
+              <div>
+                <dt>Event / strike</dt>
+                <dd id="modelOutput15Event">--</dd>
+              </div>
+              <div>
+                <dt>Live diagnostic only</dt>
+                <dd id="modelOutput15Updated">--</dd>
+              </div>
+              <div>
+                <dt>Trade decision</dt>
+                <dd id="modelOutput15Buy">--</dd>
+              </div>
+              <div>
+                <dt>Changed since first call</dt>
+                <dd id="modelOutput15Change">--</dd>
+              </div>
+              <div>
+                <dt>Projected close</dt>
+                <dd id="modelOutput15Close">--</dd>
+              </div>
+              <div>
+                <dt>Plan</dt>
+                <dd id="modelOutput15Plan">--</dd>
+              </div>
+            </dl>
+          </article>
+          <article class="model-output-card">
+            <div class="model-output-title">
+              <span>60 minute first event call</span>
+              <strong id="modelOutput60Call">--</strong>
+            </div>
+            <dl>
+              <div>
+                <dt>Event / strike</dt>
+                <dd id="modelOutput60Event">--</dd>
+              </div>
+              <div>
+                <dt>Live diagnostic only</dt>
+                <dd id="modelOutput60Updated">--</dd>
+              </div>
+              <div>
+                <dt>Trade decision</dt>
+                <dd id="modelOutput60Buy">--</dd>
+              </div>
+              <div>
+                <dt>Changed since first call</dt>
+                <dd id="modelOutput60Change">--</dd>
+              </div>
+              <div>
+                <dt>Projected close</dt>
+                <dd id="modelOutput60Close">--</dd>
+              </div>
+              <div>
+                <dt>Plan</dt>
+                <dd id="modelOutput60Plan">--</dd>
+              </div>
+            </dl>
+          </article>
+        </div>
+      </section>
+
+      <section class="forecast-grid">
+        <article class="forecast-card" id="card15">
+          <div class="card-head">
+            <div>
+              <span>15 minute event dashboard</span>
+              <h2>Single target YES/NO event</h2>
+            </div>
+            <b id="direction15">--</b>
+          </div>
+          <div class="contract-box">
+            <div>
+              <span>Kalshi contract</span>
+              <strong id="contract15">--</strong>
+            </div>
+            <div>
+              <span>Target / strike</span>
+              <strong id="strike15">--</strong>
+            </div>
+            <div>
+              <span>Projected BTC close</span>
+              <strong id="close15">--</strong>
+            </div>
+            <div>
+              <span>Trade decision</span>
+              <strong id="bet15">--</strong>
+            </div>
+            <div>
+              <span>Execution plan</span>
+              <strong id="plan15">--</strong>
+            </div>
+          </div>
+          <div class="prob-row">
+            <div>
+              <span>Ends YES</span>
+              <strong id="yes15">--</strong>
+            </div>
+            <div>
+              <span>Ends NO</span>
+              <strong id="no15">--</strong>
+            </div>
+          </div>
+          <div class="meter"><i id="meter15"></i></div>
+          <p id="stats15">Waiting for model...</p>
+        </article>
+
+        <article class="forecast-card" id="card60">
+          <div class="card-head">
+            <div>
+              <span>60 minute event dashboard</span>
+              <h2>Strike ladder YES/NO scanner</h2>
+            </div>
+            <b id="direction60">--</b>
+          </div>
+          <div class="contract-box">
+            <div>
+              <span>Kalshi contract</span>
+              <strong id="contract60">--</strong>
+            </div>
+            <div>
+              <span>Target / strike</span>
+              <strong id="strike60">--</strong>
+            </div>
+            <div>
+              <span>Projected BTC close</span>
+              <strong id="close60">--</strong>
+            </div>
+            <div>
+              <span>Trade decision</span>
+              <strong id="bet60">--</strong>
+            </div>
+            <div>
+              <span>Execution plan</span>
+              <strong id="plan60">--</strong>
+            </div>
+          </div>
+          <div class="prob-row">
+            <div>
+              <span>Ends YES</span>
+              <strong id="yes60">--</strong>
+            </div>
+            <div>
+              <span>Ends NO</span>
+              <strong id="no60">--</strong>
+            </div>
+          </div>
+          <div class="meter"><i id="meter60"></i></div>
+          <p id="stats60">Waiting for model...</p>
+          <div class="ladder-panel">
+            <div class="panel-head">
+              <div>
+                <span>60m strike ladder</span>
+                <h2>Nearby $100 strike candidates</h2>
+              </div>
+              <small id="ladder60Summary">--</small>
+            </div>
+            <div class="history-table ladder-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Strike</th>
+                    <th>Model</th>
+                    <th>YES ask</th>
+                    <th>NO ask</th>
+                    <th>Candidate call</th>
+                  </tr>
+                </thead>
+                <tbody id="ladder60Rows">
+                  <tr><td colspan="5">Waiting for 60m ladder...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <span>Market chart</span>
+              <h2>Kalshi yes probability history</h2>
+            </div>
+            <small id="ticker">--</small>
+          </div>
+          <canvas id="chart" width="1200" height="520"></canvas>
+        </div>
+
+        <aside class="panel">
+          <div class="panel-head">
+            <div>
+              <span>Model inputs</span>
+              <h2>Kalshi summary</h2>
+            </div>
+          </div>
+          <ul id="readout"></ul>
+          <div class="notice" id="warning"></div>
+        </aside>
+      </section>
+    </main>
+    <script src="./app.js?v=20260713-04"></script>
+  </body>
+</html>

@@ -1,0 +1,1379 @@
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+class TenDayStore:
+    def __init__(self, db_path: Path, retention_days: int = 10):
+        self.db_path = db_path
+        self.retention_days = max(1, int(retention_days or 10))
+        self._lock = threading.Lock()
+        self._last_prune_ts = 0
+        self._init_schema()
+
+    def record_spot(self, btc_price: dict[str, Any], generated_at: int | None = None) -> None:
+        ts = int(generated_at or time.time())
+        source = str(btc_price.get("source") or "unknown")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO btc_ticks (
+                    ts, source, usd, bid, ask, trade_id, exchange_time, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    source,
+                    self._float(btc_price.get("usd")),
+                    self._float(btc_price.get("bid")),
+                    self._float(btc_price.get("ask")),
+                    self._int(btc_price.get("tradeId")),
+                    str(btc_price.get("exchangeTime") or ""),
+                    self._json(btc_price),
+                    int(time.time()),
+                ),
+            )
+            self._maybe_prune(conn)
+
+    def price_action_profile(self, current_price: float | None = None, now_ts: int | None = None) -> dict[str, Any]:
+        now = int(now_ts or time.time())
+        cutoff = now - 6 * 3600
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, usd
+                FROM btc_ticks
+                WHERE usd IS NOT NULL AND usd > 0 AND ts >= ?
+                ORDER BY ts
+                """,
+                (cutoff,),
+            ).fetchall()
+        prices_by_ts: dict[int, float] = {}
+        for row in rows:
+            ts = self._int(row["ts"])
+            price = self._float(row["usd"])
+            if ts is not None and price is not None and price > 0:
+                prices_by_ts[ts] = price
+        if current_price is not None and current_price > 0:
+            prices_by_ts[now] = float(current_price)
+        points = sorted(prices_by_ts.items())
+        if len(points) < 4:
+            return {
+                "available": False,
+                "samples": len(points),
+                "source": "local-btc-ticks",
+                "reason": "Not enough stored BTC ticks for price-action features.",
+                "updatedAt": now,
+            }
+
+        latest_ts, latest_price = points[-1]
+        current = float(current_price or latest_price)
+        returns = {
+            "1m": self._window_return(points, current, now, 60),
+            "5m": self._window_return(points, current, now, 5 * 60),
+            "15m": self._window_return(points, current, now, 15 * 60),
+            "60m": self._window_return(points, current, now, 60 * 60),
+        }
+        sigma_15 = self._event_sigma(points, now, 15)
+        sigma_60 = self._event_sigma(points, now, 60)
+        h15_return = self._weighted_return(returns, [("1m", 0.40), ("5m", 0.38), ("15m", 0.22)])
+        h60_return = self._weighted_return(returns, [("5m", 0.25), ("15m", 0.35), ("60m", 0.40)])
+        return {
+            "available": True,
+            "samples": len(points),
+            "source": "local-btc-ticks",
+            "updatedAt": now,
+            "latestTs": latest_ts,
+            "latestPrice": current,
+            "returns": returns,
+            "horizons": {
+                "15": self._horizon_action(h15_return, sigma_15),
+                "60": self._horizon_action(h60_return, sigma_60),
+            },
+        }
+
+    def recent_btc_prices(self, seconds: int = 60) -> list[float]:
+        now = int(time.time())
+        cutoff = now - max(1, int(seconds or 60))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT usd
+                FROM btc_ticks
+                WHERE usd IS NOT NULL AND usd > 0 AND ts >= ?
+                ORDER BY ts
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [float(row["usd"]) for row in rows if self._float(row["usd"]) is not None]
+
+    def recent_forecast_probabilities(self, horizon_minutes: int, limit: int = 20) -> list[float]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT yes_probability
+                FROM forecast_predictions
+                WHERE horizon_minutes = ? AND yes_probability IS NOT NULL
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (int(horizon_minutes or 0), max(5, min(100, int(limit or 20)))),
+            ).fetchall()
+        return [float(row["yes_probability"]) for row in rows if self._float(row["yes_probability"]) is not None]
+
+    def learning_rows(self, limit: int = 5000) -> list[dict[str, Any]]:
+        max_rows = max(100, min(20000, int(limit or 5000)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    fp.id, fp.ticker, fp.event_ticker, fp.horizon_minutes,
+                    fp.first_generated_at, fp.updated_at, fp.close_time, fp.strike,
+                    fp.strike_label, fp.btc_usd, fp.model_mode, fp.raw_yes_probability,
+                    fp.yes_probability, fp.no_probability, fp.predicted_side,
+                    fp.bet_action, fp.bet_side, fp.bet_edge, fp.bet_ask, fp.bet_fair,
+                    fp.locked_at, fp.payload_json,
+                    COALESCE(fp.actual, ro.actual) AS actual,
+                    COALESCE(fp.actual_label, ro.actual_label) AS actual_label,
+                    COALESCE(fp.resolved_at, ro.resolved_at) AS resolved_at,
+                    COALESCE(NULLIF(fp.kalshi_status, ''), ro.kalshi_status) AS kalshi_status,
+                    COALESCE(NULLIF(fp.kalshi_result, ''), ro.kalshi_result) AS kalshi_result
+                FROM forecast_predictions fp
+                LEFT JOIN resolved_outcomes ro ON ro.ticker = fp.ticker
+                WHERE fp.yes_probability IS NOT NULL
+                ORDER BY fp.first_generated_at DESC
+                LIMIT ?
+                """,
+                (max_rows,),
+            ).fetchall()
+        return [self._forecast_prediction_row(row) for row in rows]
+
+    def historical_btc_candles(self, start_ts: int, end_ts: int) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, open, high, low, close, volume, source
+                FROM historical_btc_candles
+                WHERE ts >= ? AND ts <= ?
+                ORDER BY ts
+                """,
+                (int(start_ts), int(end_ts)),
+            ).fetchall()
+        return [
+            {
+                "ts": int(row["ts"]),
+                "open": self._float(row["open"]),
+                "high": self._float(row["high"]),
+                "low": self._float(row["low"]),
+                "close": self._float(row["close"]),
+                "volume": self._float(row["volume"]) or 0.0,
+                "source": row["source"] or "binance-btcusdt-1m",
+            }
+            for row in rows
+        ]
+
+    def record_historical_btc_candles(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = int(time.time())
+        written = 0
+        with self._lock, self._connect() as conn:
+            for row in rows:
+                ts = self._int(row.get("ts"))
+                close = self._float(row.get("close"))
+                if ts is None or close is None or close <= 0:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO historical_btc_candles (
+                        ts, open, high, low, close, volume, source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ts) DO UPDATE SET
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        volume = excluded.volume,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ts,
+                        self._float(row.get("open")),
+                        self._float(row.get("high")),
+                        self._float(row.get("low")),
+                        close,
+                        self._float(row.get("volume")) or 0.0,
+                        str(row.get("source") or "binance-btcusdt-1m"),
+                        now,
+                    ),
+                )
+                written += 1
+            self._maybe_prune(conn)
+        return written
+
+    def record_backfill_features(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = int(time.time())
+        written = 0
+        with self._lock, self._connect() as conn:
+            for row in rows:
+                ticker = str(row.get("ticker") or "")
+                if not ticker:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO historical_backfill_features (
+                        ticker, event_ticker, series_ticker, horizon_minutes, close_ts,
+                        prediction_ts, strike, strike_label, actual, actual_label,
+                        btc_prediction, btc_close, price_distance_pct, return_1m,
+                        return_5m, return_15m, return_60m, realized_vol_15m,
+                        realized_vol_60m, rsi14, macd_hist, bollinger_b,
+                        vwap_deviation_pct, volume_spike_multiplier, candle_samples,
+                        source, payload_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ticker) DO UPDATE SET
+                        event_ticker = excluded.event_ticker,
+                        series_ticker = excluded.series_ticker,
+                        horizon_minutes = excluded.horizon_minutes,
+                        close_ts = excluded.close_ts,
+                        prediction_ts = excluded.prediction_ts,
+                        strike = excluded.strike,
+                        strike_label = excluded.strike_label,
+                        actual = excluded.actual,
+                        actual_label = excluded.actual_label,
+                        btc_prediction = excluded.btc_prediction,
+                        btc_close = excluded.btc_close,
+                        price_distance_pct = excluded.price_distance_pct,
+                        return_1m = excluded.return_1m,
+                        return_5m = excluded.return_5m,
+                        return_15m = excluded.return_15m,
+                        return_60m = excluded.return_60m,
+                        realized_vol_15m = excluded.realized_vol_15m,
+                        realized_vol_60m = excluded.realized_vol_60m,
+                        rsi14 = excluded.rsi14,
+                        macd_hist = excluded.macd_hist,
+                        bollinger_b = excluded.bollinger_b,
+                        vwap_deviation_pct = excluded.vwap_deviation_pct,
+                        volume_spike_multiplier = excluded.volume_spike_multiplier,
+                        candle_samples = excluded.candle_samples,
+                        source = excluded.source,
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ticker,
+                        str(row.get("eventTicker") or ""),
+                        str(row.get("seriesTicker") or ""),
+                        self._int(row.get("horizonMinutes")),
+                        self._int(row.get("closeTs")),
+                        self._int(row.get("predictionTs")),
+                        self._float(row.get("strike")),
+                        str(row.get("strikeLabel") or ""),
+                        self._int(row.get("actual")),
+                        str(row.get("actualLabel") or ""),
+                        self._float(row.get("btcPrediction")),
+                        self._float(row.get("btcClose")),
+                        self._float(row.get("priceDistancePct")),
+                        self._float(row.get("return1m")),
+                        self._float(row.get("return5m")),
+                        self._float(row.get("return15m")),
+                        self._float(row.get("return60m")),
+                        self._float(row.get("realizedVol15m")),
+                        self._float(row.get("realizedVol60m")),
+                        self._float(row.get("rsi14")),
+                        self._float(row.get("macdHist")),
+                        self._float(row.get("bollingerB")),
+                        self._float(row.get("vwapDeviationPct")),
+                        self._float(row.get("volumeSpikeMultiplier")),
+                        self._int(row.get("candleSamples")),
+                        str(row.get("source") or "historical-backfill"),
+                        self._json(row.get("payload") or row),
+                        now,
+                    ),
+                )
+                written += 1
+            self._maybe_prune(conn)
+        return written
+
+    def backfill_feature_stats(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            summary = conn.execute(
+                """
+                SELECT COUNT(*) AS rows,
+                       MIN(prediction_ts) AS oldest_prediction,
+                       MAX(prediction_ts) AS newest_prediction,
+                       SUM(CASE WHEN actual = 1 THEN 1 ELSE 0 END) AS yes_count,
+                       SUM(CASE
+                           WHEN price_distance_pct IS NOT NULL
+                            AND ((price_distance_pct <= 0 AND actual = 1) OR (price_distance_pct > 0 AND actual = 0))
+                           THEN 1 ELSE 0 END) AS distance_rule_correct,
+                       SUM(CASE WHEN price_distance_pct IS NOT NULL THEN 1 ELSE 0 END) AS distance_rule_total
+                FROM historical_backfill_features
+                """
+            ).fetchone()
+            by_series = conn.execute(
+                """
+                SELECT series_ticker, horizon_minutes, COUNT(*) AS rows,
+                       SUM(CASE WHEN actual = 1 THEN 1 ELSE 0 END) AS yes_count,
+                       SUM(CASE
+                           WHEN price_distance_pct IS NOT NULL
+                            AND ((price_distance_pct <= 0 AND actual = 1) OR (price_distance_pct > 0 AND actual = 0))
+                           THEN 1 ELSE 0 END) AS distance_rule_correct,
+                       SUM(CASE WHEN price_distance_pct IS NOT NULL THEN 1 ELSE 0 END) AS distance_rule_total,
+                       MIN(prediction_ts) AS oldest_prediction,
+                       MAX(prediction_ts) AS newest_prediction
+                FROM historical_backfill_features
+                GROUP BY series_ticker, horizon_minutes
+                ORDER BY rows DESC
+                """
+            ).fetchall()
+        total = int(summary["rows"] or 0)
+        yes_count = int(summary["yes_count"] or 0)
+        distance_total = int(summary["distance_rule_total"] or 0)
+        distance_correct = int(summary["distance_rule_correct"] or 0)
+        return {
+            "rows": total,
+            "yesCount": yes_count,
+            "noCount": max(0, total - yes_count),
+            "yesRate": (yes_count / total) if total else None,
+            "distanceRule": {
+                "samples": distance_total,
+                "correct": distance_correct,
+                "hitRate": (distance_correct / distance_total) if distance_total else None,
+            },
+            "oldestPredictionTs": summary["oldest_prediction"],
+            "newestPredictionTs": summary["newest_prediction"],
+            "bySeries": [
+                {
+                    "seriesTicker": row["series_ticker"] or "",
+                    "horizonMinutes": int(row["horizon_minutes"] or 0),
+                    "rows": int(row["rows"] or 0),
+                    "yesCount": int(row["yes_count"] or 0),
+                    "yesRate": (float(row["yes_count"] or 0) / float(row["rows"])) if row["rows"] else None,
+                    "distanceRule": {
+                        "samples": int(row["distance_rule_total"] or 0),
+                        "correct": int(row["distance_rule_correct"] or 0),
+                        "hitRate": (
+                            float(row["distance_rule_correct"] or 0) / float(row["distance_rule_total"])
+                            if row["distance_rule_total"] else None
+                        ),
+                    },
+                    "oldestPredictionTs": row["oldest_prediction"],
+                    "newestPredictionTs": row["newest_prediction"],
+                }
+                for row in by_series
+            ],
+        }
+
+    def backfill_prior(
+        self,
+        horizon_minutes: int,
+        price_distance_pct: float | None,
+        return_5m: float | None = None,
+    ) -> dict[str, Any]:
+        horizon = int(horizon_minutes or 0)
+        if price_distance_pct is None:
+            return {"available": False, "yesRate": None, "samples": 0, "source": "historical_backfill_features"}
+        distance = float(price_distance_pct)
+        narrow_band = max(0.04, min(0.35, abs(distance) * 0.45 + 0.04))
+        wide_band = max(0.12, min(0.80, abs(distance) * 0.90 + 0.12))
+        momentum = self._float(return_5m)
+        with self._lock, self._connect() as conn:
+            rows = self._backfill_prior_rows(conn, horizon, distance, narrow_band, momentum, same_momentum=True)
+            source = "distance+momentum"
+            if len(rows) < 20:
+                rows = self._backfill_prior_rows(conn, horizon, distance, narrow_band, None, same_momentum=False)
+                source = "distance"
+            if len(rows) < 20:
+                rows = self._backfill_prior_rows(conn, horizon, distance, wide_band, None, same_momentum=False)
+                source = "wide-distance"
+        samples = len(rows)
+        if samples < 8:
+            return {"available": False, "yesRate": None, "samples": samples, "source": source}
+        yes = sum(int(row["actual"] or 0) for row in rows)
+        yes_rate = yes / samples
+        prior_strength = 16.0
+        smoothed = ((yes_rate * samples) + 0.5 * prior_strength) / (samples + prior_strength)
+        return {
+            "available": True,
+            "yesRate": smoothed,
+            "rawYesRate": yes_rate,
+            "samples": samples,
+            "source": source,
+            "distanceBandPct": wide_band if source == "wide-distance" else narrow_band,
+        }
+
+    def _backfill_prior_rows(
+        self,
+        conn: sqlite3.Connection,
+        horizon: int,
+        distance: float,
+        band: float,
+        momentum: float | None,
+        *,
+        same_momentum: bool,
+    ) -> list[sqlite3.Row]:
+        params: list[Any] = [horizon, distance, band]
+        momentum_clause = ""
+        if same_momentum and momentum is not None and abs(momentum) > 0.00001:
+            momentum_clause = "AND return_5m IS NOT NULL AND (return_5m >= 0) = ?"
+            params.append(1 if momentum >= 0 else 0)
+        return conn.execute(
+            f"""
+            SELECT actual
+            FROM historical_backfill_features
+            WHERE horizon_minutes = ?
+              AND price_distance_pct IS NOT NULL
+              AND ABS(price_distance_pct - ?) <= ?
+              {momentum_clause}
+            ORDER BY prediction_ts DESC
+            LIMIT 1000
+            """,
+            tuple(params),
+        ).fetchall()
+
+    def record_prediction_payload(self, payload: dict[str, Any]) -> None:
+        generated_at = int(payload.get("generatedAt") or time.time())
+        market = payload.get("market") or {}
+        btc_price = payload.get("btcPrice") or {}
+        self.record_spot(btc_price, generated_at)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO prediction_snapshots (
+                    generated_at, mode, market_ticker, event_ticker, btc_usd, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    generated_at,
+                    str(payload.get("mode") or ""),
+                    str(market.get("ticker") or ""),
+                    str(market.get("event_ticker") or market.get("eventTicker") or ""),
+                    self._float(btc_price.get("usd")),
+                    self._json(self._compact_snapshot(payload)),
+                    int(time.time()),
+                ),
+            )
+            for forecast in payload.get("forecasts", []):
+                self._insert_forecast(conn, forecast, payload, generated_at)
+                self._insert_contract_quote(conn, forecast.get("contract") or {}, forecast, generated_at, "primary")
+                for row in forecast.get("strikeLadder") or []:
+                    self._insert_ladder_quote(conn, row, forecast, generated_at)
+            self._maybe_prune(conn)
+
+    def sync_prediction_log(self, log_file: Path) -> None:
+        if not log_file.exists():
+            return
+        rows: list[dict[str, Any]] = []
+        try:
+            for line in log_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+        except (OSError, json.JSONDecodeError):
+            return
+        rows.sort(key=lambda item: int(item.get("generatedAt") or 0))
+        with self._lock, self._connect() as conn:
+            for row in rows:
+                log_row = dict(row)
+                log_row["updatedAt"] = log_row.get("generatedAt")
+                log_row.pop("lastUpdatedAt", None)
+                self._insert_log_row(conn, log_row)
+            self._maybe_prune(conn)
+            self._rebuild_session_hour_rates(conn)
+
+    def record_historical_outcomes(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        with self._lock, self._connect() as conn:
+            for row in rows:
+                ticker = str(row.get("ticker") or "")
+                if not ticker:
+                    continue
+                actual = row.get("actual")
+                actual = int(actual) if actual in (0, 1) else None
+                if actual is None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO historical_kalshi_markets (
+                        ticker, event_ticker, series_ticker, title, close_time, strike,
+                        strike_label, actual, actual_label, kalshi_status, kalshi_result,
+                        payload_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ticker) DO UPDATE SET
+                        event_ticker = excluded.event_ticker,
+                        series_ticker = excluded.series_ticker,
+                        title = excluded.title,
+                        close_time = excluded.close_time,
+                        strike = excluded.strike,
+                        strike_label = excluded.strike_label,
+                        actual = excluded.actual,
+                        actual_label = excluded.actual_label,
+                        kalshi_status = excluded.kalshi_status,
+                        kalshi_result = excluded.kalshi_result,
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ticker,
+                        str(row.get("eventTicker") or ""),
+                        str(row.get("seriesTicker") or ""),
+                        str(row.get("title") or ""),
+                        str(row.get("closeTime") or ""),
+                        self._float(row.get("strike")),
+                        str(row.get("strikeLabel") or ""),
+                        actual,
+                        str(row.get("actualLabel") or ("YES" if actual == 1 else "NO")),
+                        str(row.get("kalshiStatus") or ""),
+                        str(row.get("kalshiResult") or ""),
+                        self._json(row.get("payload") or row),
+                        int(time.time()),
+                    ),
+                )
+            self._maybe_prune(conn)
+            self._rebuild_session_hour_rates(conn)
+
+    def seed_resolved_from_historical(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ticker, event_ticker, actual, actual_label, close_time,
+                       kalshi_status, kalshi_result, updated_at
+                FROM historical_kalshi_markets
+                WHERE actual IN (0, 1)
+                """
+            ).fetchall()
+            for row in rows:
+                actual = self._int(row["actual"])
+                if actual not in (0, 1):
+                    continue
+                resolved_at = self._parse_time(row["close_time"]) or self._int(row["updated_at"]) or int(time.time())
+                conn.execute(
+                    """
+                    INSERT INTO resolved_outcomes (
+                        ticker, event_ticker, actual, actual_label, resolved_at,
+                        kalshi_status, kalshi_result, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ticker) DO UPDATE SET
+                        event_ticker = excluded.event_ticker,
+                        actual = excluded.actual,
+                        actual_label = excluded.actual_label,
+                        resolved_at = excluded.resolved_at,
+                        kalshi_status = excluded.kalshi_status,
+                        kalshi_result = excluded.kalshi_result,
+                        updated_at = excluded.updated_at
+                    """
+                    ,
+                    (
+                        str(row["ticker"] or ""),
+                        str(row["event_ticker"] or ""),
+                        actual,
+                        str(row["actual_label"] or ("YES" if actual == 1 else "NO")),
+                        resolved_at,
+                        str(row["kalshi_status"] or ""),
+                        str(row["kalshi_result"] or ""),
+                        int(time.time()),
+                    ),
+                )
+            self._maybe_prune(conn)
+            self._rebuild_session_hour_rates(conn)
+            resolved_count = conn.execute("SELECT COUNT(*) AS count FROM resolved_outcomes").fetchone()
+        return {
+            "historicalRows": len(rows),
+            "resolvedRows": int(resolved_count["count"] or 0),
+            "updatedAt": int(time.time()),
+        }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            tables = {}
+            for table, ts_col in (
+                ("btc_ticks", "ts"),
+                ("historical_btc_candles", "ts"),
+                ("prediction_snapshots", "generated_at"),
+                ("forecast_predictions", "updated_at"),
+                ("contract_quotes", "ts"),
+                ("resolved_outcomes", "resolved_at"),
+                ("historical_kalshi_markets", "updated_at"),
+                ("historical_backfill_features", "prediction_ts"),
+                ("session_hour_rates", "last_updated"),
+            ):
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS count, MIN({ts_col}) AS oldest, MAX({ts_col}) AS newest FROM {table}"
+                ).fetchone()
+                tables[table] = {
+                    "rows": int(row["count"] or 0),
+                    "oldestTs": row["oldest"],
+                    "newestTs": row["newest"],
+                }
+            size_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+            return {
+                "path": str(self.db_path),
+                "retentionDays": self.retention_days,
+                "sizeBytes": size_bytes,
+                "tables": tables,
+                "updatedAt": int(time.time()),
+            }
+
+    def rebuild_session_hour_rates(self) -> None:
+        with self._lock, self._connect() as conn:
+            self._rebuild_session_hour_rates(conn)
+
+    def get_session_hour_rate(self, utc_hour: int) -> dict[str, Any]:
+        hour = max(0, min(23, int(utc_hour or 0)))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT utc_hour, yes_count, total_count, yes_rate, last_updated
+                FROM session_hour_rates
+                WHERE utc_hour = ?
+                """,
+                (hour,),
+            ).fetchone()
+        if not row:
+            return {"utcHour": hour, "yesRate": 0.5, "nSamples": 0, "reliable": False, "lastUpdated": None}
+        samples = int(row["total_count"] or 0)
+        raw_rate = self._float(row["yes_rate"])
+        yes_rate = raw_rate if raw_rate is not None and samples >= 5 else 0.5
+        return {
+            "utcHour": hour,
+            "yesRate": max(0.0, min(1.0, float(yes_rate))),
+            "nSamples": samples,
+            "reliable": samples >= 10,
+            "lastUpdated": row["last_updated"],
+        }
+
+    def _init_schema(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+
+                CREATE TABLE IF NOT EXISTS store_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS btc_ticks (
+                    ts INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    usd REAL,
+                    bid REAL,
+                    ask REAL,
+                    trade_id INTEGER,
+                    exchange_time TEXT,
+                    payload_json TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (ts, source)
+                );
+
+                CREATE TABLE IF NOT EXISTS historical_btc_candles (
+                    ts INTEGER PRIMARY KEY,
+                    open REAL,
+                    high REAL,
+                    low REAL,
+                    close REAL,
+                    volume REAL,
+                    source TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS prediction_snapshots (
+                    generated_at INTEGER PRIMARY KEY,
+                    mode TEXT,
+                    market_ticker TEXT,
+                    event_ticker TEXT,
+                    btc_usd REAL,
+                    payload_json TEXT,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS forecast_predictions (
+                    id TEXT PRIMARY KEY,
+                    ticker TEXT,
+                    event_ticker TEXT,
+                    horizon_minutes INTEGER,
+                    first_generated_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    close_time TEXT,
+                    strike REAL,
+                    strike_label TEXT,
+                    btc_usd REAL,
+                    model_mode TEXT,
+                    raw_yes_probability REAL,
+                    yes_probability REAL,
+                    no_probability REAL,
+                    predicted_side TEXT,
+                    bet_action TEXT,
+                    bet_side TEXT,
+                    bet_edge REAL,
+                    bet_ask REAL,
+                    bet_fair REAL,
+                    locked_at INTEGER,
+                    actual INTEGER,
+                    actual_label TEXT,
+                    resolved_at INTEGER,
+                    kalshi_status TEXT,
+                    kalshi_result TEXT,
+                    payload_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS contract_quotes (
+                    id TEXT PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    ticker TEXT NOT NULL,
+                    event_ticker TEXT,
+                    series_ticker TEXT,
+                    horizon_minutes INTEGER,
+                    source TEXT,
+                    strike REAL,
+                    strike_label TEXT,
+                    close_time TEXT,
+                    status TEXT,
+                    yes_bid REAL,
+                    yes_ask REAL,
+                    no_bid REAL,
+                    no_ask REAL,
+                    last_price REAL,
+                    fair_price REAL,
+                    model_yes_probability REAL,
+                    model_no_probability REAL,
+                    bet_action TEXT,
+                    bet_side TEXT,
+                    bet_edge REAL,
+                    payload_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS resolved_outcomes (
+                    ticker TEXT PRIMARY KEY,
+                    event_ticker TEXT,
+                    actual INTEGER,
+                    actual_label TEXT,
+                    resolved_at INTEGER,
+                    kalshi_status TEXT,
+                    kalshi_result TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS historical_kalshi_markets (
+                    ticker TEXT PRIMARY KEY,
+                    event_ticker TEXT,
+                    series_ticker TEXT,
+                    title TEXT,
+                    close_time TEXT,
+                    strike REAL,
+                    strike_label TEXT,
+                    actual INTEGER,
+                    actual_label TEXT,
+                    kalshi_status TEXT,
+                    kalshi_result TEXT,
+                    payload_json TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS historical_backfill_features (
+                    ticker TEXT PRIMARY KEY,
+                    event_ticker TEXT,
+                    series_ticker TEXT,
+                    horizon_minutes INTEGER,
+                    close_ts INTEGER,
+                    prediction_ts INTEGER,
+                    strike REAL,
+                    strike_label TEXT,
+                    actual INTEGER,
+                    actual_label TEXT,
+                    btc_prediction REAL,
+                    btc_close REAL,
+                    price_distance_pct REAL,
+                    return_1m REAL,
+                    return_5m REAL,
+                    return_15m REAL,
+                    return_60m REAL,
+                    realized_vol_15m REAL,
+                    realized_vol_60m REAL,
+                    rsi14 REAL,
+                    macd_hist REAL,
+                    bollinger_b REAL,
+                    vwap_deviation_pct REAL,
+                    volume_spike_multiplier REAL,
+                    candle_samples INTEGER,
+                    source TEXT,
+                    payload_json TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS session_hour_rates (
+                    utc_hour INTEGER PRIMARY KEY,
+                    yes_count INTEGER DEFAULT 0,
+                    total_count INTEGER DEFAULT 0,
+                    yes_rate REAL DEFAULT 0.5,
+                    last_updated INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_btc_ticks_ts ON btc_ticks(ts);
+                CREATE INDEX IF NOT EXISTS idx_historical_btc_candles_ts ON historical_btc_candles(ts);
+                CREATE INDEX IF NOT EXISTS idx_forecast_generated ON forecast_predictions(first_generated_at);
+                CREATE INDEX IF NOT EXISTS idx_forecast_event ON forecast_predictions(event_ticker, horizon_minutes);
+                CREATE INDEX IF NOT EXISTS idx_contract_quotes_ts ON contract_quotes(ts);
+                CREATE INDEX IF NOT EXISTS idx_contract_quotes_ticker ON contract_quotes(ticker);
+                CREATE INDEX IF NOT EXISTS idx_historical_series ON historical_kalshi_markets(series_ticker, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_backfill_series_prediction ON historical_backfill_features(series_ticker, prediction_ts);
+                """
+            )
+
+    def _rebuild_session_hour_rates(self, conn: sqlite3.Connection) -> None:
+        cutoff = int(time.time()) - self.retention_days * 86400
+        rows = conn.execute(
+            """
+            SELECT actual, resolved_at
+            FROM resolved_outcomes
+            WHERE actual IN (0, 1) AND COALESCE(resolved_at, updated_at) >= ?
+            """,
+            (cutoff,),
+        ).fetchall()
+        buckets = {hour: {"yes": 0, "total": 0} for hour in range(24)}
+        for row in rows:
+            actual = self._int(row["actual"])
+            resolved_at = self._int(row["resolved_at"]) or int(time.time())
+            if actual not in (0, 1):
+                continue
+            hour = datetime.utcfromtimestamp(resolved_at).hour
+            buckets[hour]["total"] += 1
+            buckets[hour]["yes"] += 1 if actual == 1 else 0
+        now = int(time.time())
+        for hour, bucket in buckets.items():
+            total = int(bucket["total"])
+            yes = int(bucket["yes"])
+            rate = (yes / total) if total else 0.5
+            conn.execute(
+                """
+                INSERT INTO session_hour_rates (
+                    utc_hour, yes_count, total_count, yes_rate, last_updated
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(utc_hour) DO UPDATE SET
+                    yes_count = excluded.yes_count,
+                    total_count = excluded.total_count,
+                    yes_rate = excluded.yes_rate,
+                    last_updated = excluded.last_updated
+                """,
+                (hour, yes, total, rate, now),
+            )
+
+    def _forecast_prediction_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        payload = self._loads(row["payload_json"])
+        if not isinstance(payload, dict):
+            payload = {}
+        latest = payload.get("latestForecast") if isinstance(payload.get("latestForecast"), dict) else {}
+        latest_outcome = latest.get("eventOutcome") if isinstance(latest.get("eventOutcome"), dict) else {}
+        change = payload.get("predictionChange") if isinstance(payload.get("predictionChange"), dict) else {}
+        bet = payload.get("betSignal") if isinstance(payload.get("betSignal"), dict) else {}
+        trade_policy = bet.get("tradePolicy") if isinstance(bet.get("tradePolicy"), dict) else {}
+        pricing = payload.get("contractPricing") if isinstance(payload.get("contractPricing"), dict) else {}
+        projected = payload.get("projectedClose") if isinstance(payload.get("projectedClose"), dict) else {}
+        volatility = self._volatility_profile(payload)
+        updated_yes = self._float(latest_outcome.get("yesProbability")) if latest_outcome else self._float(latest.get("yesProbability"))
+        if updated_yes is None:
+            updated_yes = self._float(change.get("currentYesProbability"))
+        updated_no = self._float(latest_outcome.get("noProbability")) if latest_outcome else self._float(latest.get("noProbability"))
+        if updated_no is None and updated_yes is not None:
+            updated_no = 1.0 - updated_yes
+        actual = self._int(row["actual"])
+        return {
+            "id": row["id"],
+            "ticker": row["ticker"] or "",
+            "eventTicker": row["event_ticker"] or "",
+            "title": payload.get("title") or "",
+            "closeTime": row["close_time"] or "",
+            "horizonMinutes": self._int(row["horizon_minutes"]) or 0,
+            "generatedAt": self._int(row["first_generated_at"]) or 0,
+            "lastUpdatedAt": self._int(row["updated_at"]) or self._int(row["first_generated_at"]) or 0,
+            "modelMode": row["model_mode"] or "",
+            "btcPrice": self._float(row["btc_usd"]),
+            "strike": self._float(row["strike"]),
+            "strikeLabel": row["strike_label"] or "",
+            "marketYes": self._float(pricing.get("marketMidProbability")),
+            "rawYesProbability": self._float(row["raw_yes_probability"]),
+            "yesProbability": self._float(row["yes_probability"]),
+            "noProbability": self._float(row["no_probability"]),
+            "predictedSide": row["predicted_side"] or "",
+            "updatedYesProbability": updated_yes,
+            "updatedNoProbability": updated_no,
+            "updatedPredictedSide": (
+                latest_outcome.get("predictedSide")
+                or latest.get("predictedSide")
+                or change.get("currentSide")
+                or ""
+            ),
+            "betAction": row["bet_action"] or "",
+            "betSide": row["bet_side"] or "",
+            "betDecisionLabel": bet.get("decisionLabel") or "",
+            "betEdge": self._float(row["bet_edge"]),
+            "betAsk": self._float(row["bet_ask"]),
+            "betFair": self._float(row["bet_fair"]),
+            "tradePolicy": trade_policy,
+            "volatilityRegime": volatility.get("regime"),
+            "volatilityScore": volatility.get("score"),
+            "volatilityReason": volatility.get("reason"),
+            "projectedClosePrice": self._float(payload.get("projectedClosePrice")) or self._float(projected.get("price")),
+            "projectedCloseLow": self._float(payload.get("projectedCloseLow")) or self._float(projected.get("low")),
+            "projectedCloseHigh": self._float(payload.get("projectedCloseHigh")) or self._float(projected.get("high")),
+            "predictionChanges": payload.get("predictionChanges") if isinstance(payload.get("predictionChanges"), list) else [],
+            "lastPredictionChange": change or None,
+            "actual": actual if actual in (0, 1) else None,
+            "actualLabel": row["actual_label"] or ("YES" if actual == 1 else "NO" if actual == 0 else ""),
+            "resolvedAt": self._int(row["resolved_at"]),
+            "kalshiStatus": row["kalshi_status"] or "",
+            "kalshiResult": row["kalshi_result"] or "",
+        }
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _insert_forecast(
+        self,
+        conn: sqlite3.Connection,
+        forecast: dict[str, Any],
+        payload: dict[str, Any],
+        generated_at: int,
+    ) -> None:
+        contract = forecast.get("selectedContract") or forecast.get("contract") or {}
+        bet = forecast.get("betSignal") or {}
+        outcome = forecast.get("eventOutcome") or {}
+        ticker = str(contract.get("ticker") or "")
+        horizon = int(forecast.get("horizonMinutes") or 0)
+        if not ticker or not horizon:
+            return
+        row = {
+            "ticker": ticker,
+            "eventTicker": contract.get("eventTicker") or contract.get("event_ticker") or "",
+            "horizonMinutes": horizon,
+            "generatedAt": generated_at,
+            "closeTime": contract.get("closeTime") or "",
+            "strike": contract.get("strike"),
+            "strikeLabel": contract.get("strikeLabel") or "",
+            "btcPrice": (payload.get("btcPrice") or {}).get("usd"),
+            "modelMode": payload.get("mode") or "",
+            "rawYesProbability": forecast.get("rawYesProbability"),
+            "yesProbability": outcome.get("yesProbability", forecast.get("yesProbability")),
+            "noProbability": outcome.get("noProbability", forecast.get("noProbability")),
+            "predictedSide": outcome.get("predictedSide") or forecast.get("direction") or "",
+            "betAction": bet.get("action") or "",
+            "betSide": bet.get("side") or "",
+            "betEdge": bet.get("edge"),
+            "betAsk": bet.get("ask"),
+            "betFair": bet.get("fairPrice"),
+            "lockedAt": (forecast.get("predictionLock") or {}).get("lockedAt"),
+            "payload": self._compact_forecast(forecast),
+        }
+        self._insert_log_row(conn, row)
+
+    def _insert_log_row(self, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+        ticker = str(row.get("ticker") or "")
+        horizon = int(row.get("horizonMinutes") or 0)
+        if not ticker or not horizon:
+            return
+        event_key = str(row.get("eventTicker") or ticker)
+        prediction_id = f"{horizon}:{event_key}"
+        generated_at = int(row.get("generatedAt") or time.time())
+        updated_at = self._int(row.get("updatedAt")) or self._int(row.get("lastUpdatedAt")) or int(time.time())
+        actual = row.get("actual")
+        actual = int(actual) if actual in (0, 1) else None
+        conn.execute(
+            """
+            INSERT INTO forecast_predictions (
+                id, ticker, event_ticker, horizon_minutes, first_generated_at, updated_at,
+                close_time, strike, strike_label, btc_usd, model_mode, raw_yes_probability,
+                yes_probability, no_probability, predicted_side, bet_action, bet_side,
+                bet_edge, bet_ask, bet_fair, locked_at, actual, actual_label, resolved_at,
+                kalshi_status, kalshi_result, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                updated_at = MAX(forecast_predictions.updated_at, excluded.updated_at),
+                ticker = excluded.ticker,
+                event_ticker = excluded.event_ticker,
+                close_time = excluded.close_time,
+                strike = excluded.strike,
+                strike_label = excluded.strike_label,
+                btc_usd = excluded.btc_usd,
+                model_mode = excluded.model_mode,
+                raw_yes_probability = excluded.raw_yes_probability,
+                yes_probability = excluded.yes_probability,
+                no_probability = excluded.no_probability,
+                predicted_side = excluded.predicted_side,
+                bet_action = excluded.bet_action,
+                bet_side = excluded.bet_side,
+                bet_edge = excluded.bet_edge,
+                bet_ask = excluded.bet_ask,
+                bet_fair = excluded.bet_fair,
+                payload_json = excluded.payload_json,
+                actual = COALESCE(excluded.actual, forecast_predictions.actual),
+                actual_label = COALESCE(excluded.actual_label, forecast_predictions.actual_label),
+                resolved_at = COALESCE(excluded.resolved_at, forecast_predictions.resolved_at),
+                kalshi_status = COALESCE(NULLIF(excluded.kalshi_status, ''), forecast_predictions.kalshi_status),
+                kalshi_result = COALESCE(NULLIF(excluded.kalshi_result, ''), forecast_predictions.kalshi_result)
+            WHERE excluded.updated_at >= forecast_predictions.updated_at
+            """,
+            (
+                prediction_id,
+                ticker,
+                str(row.get("eventTicker") or ""),
+                horizon,
+                generated_at,
+                updated_at,
+                str(row.get("closeTime") or ""),
+                self._float(row.get("strike")),
+                str(row.get("strikeLabel") or ""),
+                self._float(row.get("btcPrice")),
+                str(row.get("modelMode") or ""),
+                self._float(row.get("rawYesProbability")),
+                self._float(row.get("yesProbability")),
+                self._float(row.get("noProbability")),
+                str(row.get("predictedSide") or ""),
+                str(row.get("betAction") or ""),
+                str(row.get("betSide") or ""),
+                self._float(row.get("betEdge")),
+                self._float(row.get("betAsk")),
+                self._float(row.get("betFair")),
+                self._int(row.get("lockedAt")),
+                actual,
+                str(row.get("actualLabel") or "") if actual is not None else None,
+                self._int(row.get("resolvedAt")),
+                str(row.get("kalshiStatus") or ""),
+                str(row.get("kalshiResult") or ""),
+                self._json(row.get("payload") or row),
+            ),
+        )
+        if actual is not None:
+            conn.execute(
+                """
+                INSERT INTO resolved_outcomes (
+                    ticker, event_ticker, actual, actual_label, resolved_at, kalshi_status, kalshi_result, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ticker) DO UPDATE SET
+                    actual = excluded.actual,
+                    actual_label = excluded.actual_label,
+                    resolved_at = excluded.resolved_at,
+                    kalshi_status = excluded.kalshi_status,
+                    kalshi_result = excluded.kalshi_result,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    ticker,
+                    str(row.get("eventTicker") or ""),
+                    actual,
+                    str(row.get("actualLabel") or ("YES" if actual == 1 else "NO")),
+                    self._int(row.get("resolvedAt")) or int(time.time()),
+                    str(row.get("kalshiStatus") or ""),
+                    str(row.get("kalshiResult") or ""),
+                    int(time.time()),
+                ),
+            )
+
+    def _insert_contract_quote(
+        self,
+        conn: sqlite3.Connection,
+        contract: dict[str, Any],
+        forecast: dict[str, Any],
+        ts: int,
+        source: str,
+    ) -> None:
+        ticker = str(contract.get("ticker") or "")
+        if not ticker:
+            return
+        bet = forecast.get("betSignal") or {}
+        quote_id = f"{source}:{ts}:{ticker}"
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO contract_quotes (
+                id, ts, ticker, event_ticker, series_ticker, horizon_minutes, source,
+                strike, strike_label, close_time, status, yes_bid, yes_ask, no_bid,
+                no_ask, last_price, fair_price, model_yes_probability, model_no_probability,
+                bet_action, bet_side, bet_edge, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                quote_id,
+                ts,
+                ticker,
+                str(contract.get("eventTicker") or ""),
+                str(contract.get("seriesTicker") or ""),
+                int(forecast.get("horizonMinutes") or 0),
+                source,
+                self._float(contract.get("strike")),
+                str(contract.get("strikeLabel") or ""),
+                str(contract.get("closeTime") or ""),
+                str(contract.get("status") or ""),
+                self._float(contract.get("yesBid")),
+                self._float(contract.get("yesAsk")),
+                self._float(contract.get("noBid")),
+                self._float(contract.get("noAsk")),
+                self._float(contract.get("lastPrice")),
+                self._float(bet.get("fairPrice")),
+                self._float(forecast.get("yesProbability")),
+                self._float(forecast.get("noProbability")),
+                str(bet.get("action") or ""),
+                str(bet.get("side") or ""),
+                self._float(bet.get("edge")),
+                self._json(self._compact_contract(contract)),
+            ),
+        )
+
+    def _insert_ladder_quote(
+        self,
+        conn: sqlite3.Connection,
+        row: dict[str, Any],
+        forecast: dict[str, Any],
+        ts: int,
+    ) -> None:
+        ticker = str(row.get("ticker") or "")
+        if not ticker:
+            return
+        quote_id = f"ladder:{ts}:{ticker}"
+        contract = forecast.get("contract") or {}
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO contract_quotes (
+                id, ts, ticker, event_ticker, series_ticker, horizon_minutes, source,
+                strike, strike_label, close_time, status, yes_bid, yes_ask, no_bid,
+                no_ask, last_price, fair_price, model_yes_probability, model_no_probability,
+                bet_action, bet_side, bet_edge, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                quote_id,
+                ts,
+                ticker,
+                str(contract.get("eventTicker") or ""),
+                str(contract.get("seriesTicker") or "KXBTCD"),
+                int(forecast.get("horizonMinutes") or 0),
+                "ladder",
+                self._float(row.get("strike")),
+                str(row.get("strikeLabel") or ""),
+                str(contract.get("closeTime") or ""),
+                str(contract.get("status") or ""),
+                self._float(row.get("yesBid")),
+                self._float(row.get("yesAsk")),
+                self._float(row.get("noBid")),
+                self._float(row.get("noAsk")),
+                self._float(row.get("lastPrice")),
+                self._float(row.get("fairPrice")),
+                self._float(row.get("yesProbability")),
+                self._float(row.get("noProbability")),
+                str(row.get("action") or ""),
+                str(row.get("side") or ""),
+                self._float(row.get("edge")),
+                self._json(row),
+            ),
+        )
+
+    def _maybe_prune(self, conn: sqlite3.Connection) -> None:
+        now = int(time.time())
+        if now - self._last_prune_ts < 3600:
+            return
+        cutoff = now - self.retention_days * 86400
+        backfill_cutoff = now - max(self.retention_days, 90) * 86400
+        conn.execute("DELETE FROM btc_ticks WHERE ts < ?", (cutoff,))
+        conn.execute("DELETE FROM historical_btc_candles WHERE ts < ?", (backfill_cutoff,))
+        conn.execute("DELETE FROM prediction_snapshots WHERE generated_at < ?", (cutoff,))
+        conn.execute("DELETE FROM forecast_predictions WHERE first_generated_at < ?", (cutoff,))
+        conn.execute("DELETE FROM contract_quotes WHERE ts < ?", (cutoff,))
+        conn.execute("DELETE FROM resolved_outcomes WHERE COALESCE(resolved_at, updated_at) < ?", (cutoff,))
+        conn.execute("DELETE FROM historical_kalshi_markets WHERE updated_at < ?", (cutoff,))
+        conn.execute("DELETE FROM historical_backfill_features WHERE prediction_ts < ?", (backfill_cutoff,))
+        conn.execute(
+            "INSERT OR REPLACE INTO store_metadata (key, value, updated_at) VALUES (?, ?, ?)",
+            ("last_prune_cutoff", str(cutoff), now),
+        )
+        self._last_prune_ts = now
+
+    def _compact_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "generatedAt": payload.get("generatedAt"),
+            "mode": payload.get("mode"),
+            "market": payload.get("market"),
+            "btcPrice": payload.get("btcPrice"),
+            "modelInputs": payload.get("modelInputs"),
+            "btcIndicators": payload.get("btcIndicators"),
+            "recommendation": payload.get("recommendation"),
+            "recommendationsByHorizon": payload.get("recommendationsByHorizon"),
+            "learning": payload.get("learning"),
+            "warning": payload.get("warning"),
+        }
+
+    def _compact_forecast(self, forecast: dict[str, Any]) -> dict[str, Any]:
+        compact = dict(forecast)
+        compact.pop("strikeLadder", None)
+        contract = dict(compact.get("contract") or {})
+        contract.pop("ladderContracts", None)
+        compact["contract"] = contract
+        return compact
+
+    def _compact_contract(self, contract: dict[str, Any]) -> dict[str, Any]:
+        compact = dict(contract)
+        compact.pop("ladderContracts", None)
+        return compact
+
+    def _volatility_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pricing = payload.get("contractPricing") if isinstance(payload.get("contractPricing"), dict) else {}
+        indicators = payload.get("btcIndicators") if isinstance(payload.get("btcIndicators"), dict) else {}
+        if not indicators:
+            indicators = pricing.get("binanceIndicators") if isinstance(pricing.get("binanceIndicators"), dict) else {}
+        micro = payload.get("microstructure") if isinstance(payload.get("microstructure"), dict) else {}
+        if not micro:
+            micro = pricing.get("microstructure") if isinstance(pricing.get("microstructure"), dict) else {}
+        anomaly = payload.get("anomalyGuard") if isinstance(payload.get("anomalyGuard"), dict) else {}
+        if not anomaly:
+            anomaly = pricing.get("anomalyGuard") if isinstance(pricing.get("anomalyGuard"), dict) else {}
+        price_action = payload.get("priceAction") if isinstance(payload.get("priceAction"), dict) else {}
+        volume_spike = micro.get("volumeSpike") if isinstance(micro.get("volumeSpike"), dict) else {}
+        if not volume_spike:
+            volume_spike = indicators.get("volumeSpike") if isinstance(indicators.get("volumeSpike"), dict) else {}
+        abs_1m = abs(self._float(indicators.get("return1m")) or 0.0)
+        abs_5m = abs(self._float(indicators.get("return5m")) or 0.0)
+        sigma = abs(self._float(pricing.get("priceActionSigma")) or self._float(price_action.get("sigma")) or 0.0)
+        move_30s = abs(self._float(anomaly.get("movePct")) or 0.0)
+        volume_multiplier = max(0.0, self._float(volume_spike.get("multiplier")) or 0.0)
+        score = max(
+            abs_1m / 0.0015 if abs_1m else 0.0,
+            abs_5m / 0.0035 if abs_5m else 0.0,
+            sigma / 0.0045 if sigma else 0.0,
+            move_30s / 0.004 if move_30s else 0.0,
+            (volume_multiplier - 1.0) / 1.5 if volume_multiplier > 1.0 else 0.0,
+        )
+        if anomaly.get("detected") or abs_1m >= 0.0015 or abs_5m >= 0.0035 or sigma >= 0.0045 or volume_multiplier >= 2.5:
+            regime = "high"
+        elif abs_1m >= 0.0008 or abs_5m >= 0.002 or sigma >= 0.0028 or move_30s >= 0.002 or volume_multiplier >= 1.5:
+            regime = "normal"
+        elif indicators or micro or price_action:
+            regime = "quiet"
+        else:
+            regime = "unknown"
+        reasons = []
+        if abs_1m:
+            reasons.append(f"1m {abs_1m * 100:.2f}%")
+        if abs_5m:
+            reasons.append(f"5m {abs_5m * 100:.2f}%")
+        if sigma:
+            reasons.append(f"sigma {sigma * 100:.2f}%")
+        if volume_multiplier:
+            reasons.append(f"volume x{volume_multiplier:.2f}")
+        if anomaly.get("detected"):
+            reasons.append("anomaly")
+        return {"regime": regime, "score": round(score, 4), "reason": ", ".join(reasons)}
+
+    @staticmethod
+    def _window_return(points: list[tuple[int, float]], current: float, now: int, seconds: int) -> float | None:
+        target = now - seconds
+        previous = None
+        for ts, price in points:
+            if ts <= target:
+                previous = price
+            else:
+                break
+        if previous is None:
+            previous = points[0][1]
+        if previous <= 0 or current <= 0:
+            return None
+        return math.log(current / previous)
+
+    @classmethod
+    def _event_sigma(cls, points: list[tuple[int, float]], now: int, horizon_minutes: int) -> float:
+        cutoff = now - max(15 * 60, horizon_minutes * 60)
+        recent = [(ts, price) for ts, price in points if ts >= cutoff and price > 0]
+        if len(recent) < 4:
+            recent = points[-min(len(points), 120):]
+        log_returns = [
+            math.log(recent[i][1] / recent[i - 1][1])
+            for i in range(1, len(recent))
+            if recent[i - 1][1] > 0 and recent[i][1] > 0
+        ]
+        if not log_returns:
+            return 0.0015 if horizon_minutes <= 15 else 0.0035
+        variance = sum(value * value for value in log_returns) / len(log_returns)
+        median_gap = cls._median_gap([ts for ts, _ in recent])
+        steps = max(1.0, (horizon_minutes * 60.0) / max(1.0, median_gap))
+        return max(0.0008, min(0.04, math.sqrt(variance * steps)))
+
+    @staticmethod
+    def _median_gap(timestamps: list[int]) -> float:
+        gaps = sorted(
+            timestamps[i] - timestamps[i - 1]
+            for i in range(1, len(timestamps))
+            if timestamps[i] > timestamps[i - 1]
+        )
+        if not gaps:
+            return 60.0
+        return float(gaps[len(gaps) // 2])
+
+    @staticmethod
+    def _weighted_return(returns: dict[str, float | None], weights: list[tuple[str, float]]) -> float:
+        valid = [(returns.get(name), weight) for name, weight in weights if returns.get(name) is not None]
+        total = sum(weight for _, weight in valid)
+        if total <= 0:
+            return 0.0
+        return sum(float(value or 0.0) * weight for value, weight in valid) / total
+
+    @staticmethod
+    def _horizon_action(expected_return: float, sigma: float) -> dict[str, Any]:
+        score = expected_return / max(sigma, 0.0008)
+        up_probability = 1.0 / (1.0 + math.exp(-max(-8.0, min(8.0, score * 1.15))))
+        return {
+            "expectedReturn": expected_return,
+            "sigma": sigma,
+            "score": score,
+            "upProbability": max(0.05, min(0.95, up_probability)),
+        }
+
+    @staticmethod
+    def _json(payload: Any) -> str:
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    @staticmethod
+    def _loads(value: Any) -> Any:
+        if not value:
+            return None
+        try:
+            return json.loads(str(value))
+        except (TypeError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _float(value: Any) -> float | None:
+        try:
+            if value in (None, ""):
+                return None
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _int(value: Any) -> int | None:
+        try:
+            if value in (None, ""):
+                return None
+            return int(float(value))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_time(value: Any) -> int | None:
+        if not value:
+            return None
+        try:
+            return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+        except (TypeError, ValueError):
+            return None

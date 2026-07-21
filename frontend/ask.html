@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kalshi BTC Ask</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css" />
+    <link rel="stylesheet" href="./styles.css?v=20260713-04" />
+  </head>
+  <body data-page="ask">
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">Kalshi live crypto charts model</p>
+          <h1>Ask trading query</h1>
+        </div>
+        <div class="top-actions">
+          <nav class="page-nav" aria-label="Primary">
+            <a href="/">Prediction</a>
+            <a href="/dashboard">Dashboard</a>
+            <a class="active" href="/ask">Ask</a>
+          </nav>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </section>
+
+      <section class="ask-panel">
+        <form id="askForm" class="ask-form">
+          <label>
+            <span>Query</span>
+            <input id="askInput" type="search" value="Should I buy now and show results in last 5 hours" />
+          </label>
+          <button id="askSubmit" type="submit"><i class="ti ti-send"></i> Ask</button>
+        </form>
+        <div class="ask-chips" aria-label="Quick queries">
+          <button type="button" data-ask-query="Should I buy now?">Buy now</button>
+          <button type="button" data-ask-query="Show results in last hour">Last hour</button>
+          <button type="button" data-ask-query="Show 15m results in last 5 hours">15m 5 hours</button>
+          <button type="button" data-ask-query="Show 60m results in last 5 hours">60m 5 hours</button>
+          <button type="button" data-ask-query="What were the misses today?">Misses today</button>
+        </div>
+      </section>
+
+      <section class="ask-answer-panel">
+        <div class="panel-head">
+          <div>
+            <span>Answer</span>
+            <h2 id="askQuestion">--</h2>
+          </div>
+          <small id="askUpdated">--</small>
+        </div>
+        <p id="askAnswer" class="answer-text">Waiting for query...</p>
+        <div id="askRecommendations" class="ask-recommendations"></div>
+      </section>
+
+      <section class="performance-panel">
+        <div class="panel-head">
+          <div>
+            <span>Query result</span>
+            <h2 id="askScope">--</h2>
+          </div>
+          <small id="askMeta">--</small>
+        </div>
+        <div class="metric-grid">
+          <div>
+            <span>Rows</span>
+            <strong id="askRowsCount">--</strong>
+          </div>
+          <div>
+            <span>Resolved</span>
+            <strong id="askResolved">--</strong>
+          </div>
+          <div>
+            <span>First-call hit rate</span>
+            <strong id="askHitRate">--</strong>
+          </div>
+          <div>
+            <span>Logged buy hit rate</span>
+            <strong id="askBetHitRate">--</strong>
+          </div>
+        </div>
+        <div class="history-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Horizon</th>
+                <th>Event / strike</th>
+                <th>First call</th>
+                <th>Trade decision</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody id="askRows">
+              <tr><td colspan="6">No query loaded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="./app.js?v=20260713-04"></script>
+  </body>
+</html>

@@ -1,0 +1,10 @@
+# Kalshi BTC Event Predictor runtime dependencies
+#
+# This project currently uses only the Python 3.12 standard library:
+# - http.server
+# - urllib
+# - json
+# - dataclasses
+# - pathlib
+#
+# No third-party Python packages are required at runtime.

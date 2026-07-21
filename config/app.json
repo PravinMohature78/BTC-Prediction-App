@@ -1,0 +1,10 @@
+{
+  "appName": "Kalshi BTC Event Predictor",
+  "targetAsset": "BTC",
+  "lookbackDays": 30,
+  "horizonsMinutes": [15, 60],
+  "yesDefinition": "YES means BTC rises above the current spot price over the selected horizon.",
+  "aiModel": "claude-sonnet-4-6 when ANTHROPIC_API_KEY is configured; local Bayesian fallback otherwise",
+  "recommendations": ["Long", "Short", "Scalp trade only", "Sit out"],
+  "riskNotice": "Prediction-market prices and crypto prices are noisy. This tool estimates probabilities from Kalshi market data and should not be treated as guaranteed trading advice."
+}
