@@ -29,7 +29,7 @@
         <div class="panel-head">
           <div>
             <span>SQLite store</span>
-            <h2>10-day model database</h2>
+            <h2>Model database</h2>
           </div>
           <small id="databaseUpdated">--</small>
         </div>
@@ -119,6 +119,28 @@
           <div id="perfVolHigh">High vol --</div>
           <div id="perfBets">Bets --</div>
           <div id="perfWorker">Background sync --</div>
+        </div>
+        <div class="metric-grid paper-trade-grid">
+          <div>
+            <span>Paper P&L</span>
+            <strong id="paperPnl">--</strong>
+            <small id="paperPnlMeta">All priced candidates after fee</small>
+          </div>
+          <div>
+            <span>Positive-edge candidates</span>
+            <strong id="paperPositivePnl">--</strong>
+            <small id="paperPositiveMeta">Would-buy candidates</small>
+          </div>
+          <div>
+            <span>Trusted BUY calls</span>
+            <strong id="paperTrustedPnl">--</strong>
+            <small id="paperTrustedMeta">Actual model BUY gate</small>
+          </div>
+          <div>
+            <span>Skipped positive edge</span>
+            <strong id="paperSkippedPnl">--</strong>
+            <small id="paperSkippedMeta">Value candidates skipped by gate</small>
+          </div>
         </div>
         <div class="dashboard-filters" aria-label="Dashboard filters">
           <label>

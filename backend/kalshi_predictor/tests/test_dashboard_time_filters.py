@@ -96,6 +96,34 @@ class DashboardTimeFilterTests(unittest.TestCase):
         self.assertEqual(result["filteredSummary"]["total"], 2)
         self.assertEqual({item["ticker"] for item in result["recent"]}, {"night", "middle"})
 
+    def test_paper_trading_pnl_tracks_fee_adjusted_outcomes(self) -> None:
+        cal = self.calibrator()
+        rows = [
+            {
+                **row("trusted-win", ts(2026, 7, 15, 16, 0)),
+                "betAction": "BET",
+                "betSide": "YES",
+                "betAsk": 0.40,
+                "betEdge": 0.10,
+                "actual": 1,
+            },
+            {
+                **row("skipped-loss", ts(2026, 7, 15, 16, 15)),
+                "betAction": "PASS",
+                "betSide": "NO",
+                "betAsk": 0.20,
+                "betEdge": 0.05,
+                "actual": 1,
+            },
+        ]
+        result = cal.performance(rows=rows, page=1, page_size=10, filters={"horizon": "15"})
+        paper = result["filteredPaperTrading"]
+
+        self.assertAlmostEqual(paper["trustedBuys"]["totalPnl"], 0.58)
+        self.assertAlmostEqual(paper["skippedPositiveEdge"]["totalPnl"], -0.22)
+        self.assertAlmostEqual(paper["positiveEdgeCandidates"]["totalPnl"], 0.36)
+        self.assertEqual(result["recent"][0]["paperTrade"]["side"], "NO")
+
 
 if __name__ == "__main__":
     unittest.main()

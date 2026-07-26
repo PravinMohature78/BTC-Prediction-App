@@ -566,6 +566,14 @@ strong.down {
   line-height: 1;
 }
 
+.metric-grid strong.positive {
+  color: var(--green);
+}
+
+.metric-grid strong.negative {
+  color: var(--red);
+}
+
 .metric-grid small {
   display: block;
   margin-bottom: 6px;

@@ -10,6 +10,8 @@ from .http import HttpError
 
 
 class OnlineCalibrator:
+    DEFAULT_FEE = 0.02
+
     def __init__(self, log_file: Path, model_file: Path):
         self.log_file = log_file
         self.model_file = model_file
@@ -288,6 +290,12 @@ class OnlineCalibrator:
             ],
             "byVolatility": self._performance_by_volatility(resolved),
             "filteredByVolatility": self._performance_by_volatility(filtered_resolved),
+            "paperTrading": self._paper_trade_summary(resolved),
+            "filteredPaperTrading": self._paper_trade_summary(filtered_resolved),
+            "paperTradingByHorizon": [
+                {"horizonMinutes": 15, **self._paper_trade_summary([row for row in resolved if int(row.get("horizonMinutes") or 0) == 15])},
+                {"horizonMinutes": 60, **self._paper_trade_summary([row for row in resolved if int(row.get("horizonMinutes") or 0) == 60])},
+            ],
             "activeFilters": active_filters,
             "recent": [self._display_row(row) for row in filtered[start:end]],
             "pagination": {
@@ -477,6 +485,7 @@ class OnlineCalibrator:
         updated_no = self._safe_float(row.get("updatedNoProbability"), None)
         if updated_no is None and updated_yes is not None:
             updated_no = 1.0 - updated_yes
+        paper_trade = self._paper_trade_for_row(row)
         return {
             "ticker": row.get("ticker", ""),
             "eventTicker": row.get("eventTicker", ""),
@@ -515,6 +524,9 @@ class OnlineCalibrator:
             "actualLabel": row.get("actualLabel") or ("YES" if actual == 1 else "NO" if actual == 0 else "Pending"),
             "correct": self._is_correct(row) if actual in (0, 1) else None,
             "betCorrect": self._bet_correct(row) if actual in (0, 1) and row.get("betAction") == "BET" else None,
+            "paperTrade": paper_trade,
+            "paperPnl": paper_trade.get("pnl") if paper_trade else None,
+            "paperResultLabel": self._paper_result_label(row, paper_trade),
             "eventResultLabel": self._event_result_label(row),
             "tradeResultLabel": self._trade_result_label(row),
             "resolvedAt": row.get("resolvedAt"),
@@ -528,6 +540,71 @@ class OnlineCalibrator:
             return False
         yes = float(row.get("yesProbability") or 0.5)
         return (yes >= 0.5 and actual == 1) or (yes < 0.5 and actual == 0)
+
+    def _paper_trade_summary(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        trades = [self._paper_trade_for_row(row) for row in rows if row.get("actual") in (0, 1)]
+        trades = [trade for trade in trades if trade]
+        trusted = [trade for trade in trades if trade.get("decision") == "BET"]
+        positive_edge = [trade for trade in trades if (trade.get("edge") is not None and float(trade.get("edge") or 0.0) > 0)]
+        skipped_positive = [trade for trade in positive_edge if trade.get("decision") != "BET"]
+        negative_or_flat = [trade for trade in trades if not (trade.get("edge") is not None and float(trade.get("edge") or 0.0) > 0)]
+        return {
+            "fee": self.DEFAULT_FEE,
+            "allPricedCandidates": self._paper_trade_bucket(trades),
+            "trustedBuys": self._paper_trade_bucket(trusted),
+            "positiveEdgeCandidates": self._paper_trade_bucket(positive_edge),
+            "skippedPositiveEdge": self._paper_trade_bucket(skipped_positive),
+            "negativeOrFlatCandidates": self._paper_trade_bucket(negative_or_flat),
+        }
+
+    def _paper_trade_bucket(self, trades: list[dict[str, Any]]) -> dict[str, Any]:
+        count = len(trades)
+        wins = sum(1 for trade in trades if trade.get("won") is True)
+        total_pnl = sum(float(trade.get("pnl") or 0.0) for trade in trades)
+        total_cost = sum(float(trade.get("cost") or 0.0) for trade in trades)
+        return {
+            "count": count,
+            "wins": wins,
+            "losses": count - wins,
+            "hitRate": (wins / count) if count else None,
+            "totalPnl": round(total_pnl, 4),
+            "avgPnl": round(total_pnl / count, 4) if count else None,
+            "totalCost": round(total_cost, 4),
+            "roiOnCost": round(total_pnl / total_cost, 4) if total_cost > 0 else None,
+        }
+
+    def _paper_trade_for_row(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        side = str(row.get("betSide") or "").upper()
+        actual = row.get("actual")
+        ask = self._safe_float(row.get("betAsk"), None)
+        if side not in {"YES", "NO"} or actual not in (0, 1) or ask is None or ask <= 0 or ask >= 1:
+            return None
+        fee = self.DEFAULT_FEE
+        won = (side == "YES" and actual == 1) or (side == "NO" and actual == 0)
+        cost = ask + fee
+        payout = 1.0 if won else 0.0
+        pnl = payout - cost
+        return {
+            "decision": row.get("betAction") or "PASS",
+            "side": side,
+            "ask": ask,
+            "fee": fee,
+            "cost": round(cost, 4),
+            "edge": self._safe_float(row.get("betEdge"), None),
+            "fair": self._safe_float(row.get("betFair"), None),
+            "won": won,
+            "payout": payout,
+            "pnl": round(pnl, 4),
+            "roiOnCost": round(pnl / cost, 4) if cost > 0 else None,
+        }
+
+    def _paper_result_label(self, row: dict[str, Any], paper_trade: dict[str, Any] | None) -> str:
+        if not paper_trade:
+            return ""
+        prefix = "Actual BUY" if row.get("betAction") == "BET" else "Paper if bought"
+        result = "won" if paper_trade.get("won") else "lost"
+        pnl = float(paper_trade.get("pnl") or 0.0)
+        return f"{prefix} {paper_trade.get('side')} {result}; P&L {pnl:+.2f} per contract after fee"
 
     def _bet_correct(self, row: dict[str, Any]) -> bool:
         actual = row.get("actual")
