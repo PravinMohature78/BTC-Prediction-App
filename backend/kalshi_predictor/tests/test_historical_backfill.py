@@ -102,6 +102,45 @@ class HistoricalBackfillTests(unittest.TestCase):
         self.assertEqual(stats["rows"], 1)
         self.assertEqual(stats["bySeries"][0]["seriesTicker"], "KXBTC15M")
 
+    def test_incremental_store_backfill_fetches_missing_candle_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TenDayStore(Path(tmp) / "test.sqlite3", retention_days=30)
+            close_ts = int(time.time()) - 600
+            store.record_historical_outcomes([{
+                "ticker": "KXBTC15M-INCREMENTAL-TEST",
+                "eventTicker": "KXBTC15M-INCREMENTAL",
+                "seriesTicker": "KXBTC15M",
+                "title": "Incremental stored test",
+                "closeTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(close_ts)),
+                "strike": 110.0,
+                "strikeLabel": "Target Price: $110.00",
+                "actual": 0,
+                "actualLabel": "NO",
+                "kalshiStatus": "finalized",
+                "kalshiResult": "no",
+                "payload": {"ticker": "KXBTC15M-INCREMENTAL-TEST"},
+            }])
+            start_ts = close_ts - 4 * 3600
+            candles = [
+                BtcMinuteCandle(
+                    ts=start_ts + i * 60,
+                    open=100.0 + i * 0.1,
+                    high=100.2 + i * 0.1,
+                    low=99.8 + i * 0.1,
+                    close=100.0 + i * 0.1,
+                    volume=10,
+                )
+                for i in range(245)
+            ]
+            job = HistoricalBackfillJob(None, store)  # type: ignore[arg-type]
+            job._load_btc_candles = lambda _start, _end: (candles, len(candles))  # type: ignore[method-assign]
+            result = job.run_incremental_from_store(days=2, series=("KXBTC15M",), max_markets=10)
+            stats = store.backfill_feature_stats()
+
+        self.assertEqual(result["featureRowsWritten"], 1)
+        self.assertEqual(result["btcCandlesFetched"], len(candles))
+        self.assertEqual(stats["rows"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

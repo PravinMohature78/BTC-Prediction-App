@@ -77,6 +77,9 @@ class PredictorService:
             "lastPredictionAt": None,
             "lastOutcomeSyncAt": None,
             "lastHistorySyncAt": None,
+            "lastFeatureSyncAt": None,
+            "lastFeatureSyncResult": None,
+            "lastFeatureSyncError": "",
             "lastError": "",
             "loopCount": 0,
         }
@@ -622,6 +625,7 @@ class PredictorService:
                     last_prediction = now
                 if now - last_history >= history_interval:
                     self._past_outcome_stats(force=True)
+                    self._sync_historical_features_from_store()
                     self._background_state["lastHistorySyncAt"] = int(time.time())
                     last_history = now
                 self._background_state["loopCount"] = int(self._background_state.get("loopCount") or 0) + 1
@@ -645,6 +649,69 @@ class PredictorService:
             },
         }
         self._background_state["lastSpotAt"] = generated_at
+
+    def _sync_historical_features_from_store(self, max_markets: int = 2500) -> dict[str, Any]:
+        def update(progress: dict[str, Any]) -> None:
+            with self._backfill_lock:
+                self._backfill_state["progress"] = {"mode": "background-incremental", **progress}
+
+        with self._backfill_lock:
+            if self._backfill_state.get("running"):
+                result = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "historical feature sync skipped because another backfill is running",
+                    "updatedAt": int(time.time()),
+                }
+                self._background_state["lastFeatureSyncResult"] = result
+                return result
+            self._backfill_state.update({
+                "running": True,
+                "lastStartedAt": int(time.time()),
+                "lastFinishedAt": None,
+                "lastError": "",
+                "progress": {"mode": "background-incremental", "phase": "queued"},
+            })
+        try:
+            days = max(30, min(90, int(self.settings.data_retention_days or 30)))
+            job = HistoricalBackfillJob(self.client, self.store, status_callback=update)
+            result = job.run_incremental_from_store(days=days, max_markets=max_markets)
+            with self._backfill_lock:
+                self._backfill_state.update({
+                    "running": False,
+                    "lastFinishedAt": int(time.time()),
+                    "lastError": "",
+                    "lastResult": result,
+                    "progress": {"mode": "background-incremental", "phase": "complete", "updatedAt": int(time.time())},
+                })
+            self._background_state["lastFeatureSyncAt"] = int(time.time())
+            self._background_state["lastFeatureSyncResult"] = {
+                "source": result.get("source"),
+                "marketsFound": result.get("marketsFound"),
+                "featureRowsBuilt": result.get("featureRowsBuilt"),
+                "featureRowsWritten": result.get("featureRowsWritten"),
+                "btcCandlesFetched": result.get("btcCandlesFetched"),
+                "updatedAt": result.get("updatedAt"),
+            }
+            self._background_state["lastFeatureSyncError"] = ""
+            self._cache.pop("past_outcomes", None)
+            self._cache.pop("performance", None)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": str(exc), "updatedAt": int(time.time())}
+            with self._backfill_lock:
+                self._backfill_state.update({
+                    "running": False,
+                    "lastFinishedAt": int(time.time()),
+                    "lastError": str(exc),
+                    "lastResult": result,
+                    "progress": {"mode": "background-incremental", "phase": "failed", "error": str(exc), "updatedAt": int(time.time())},
+                })
+            self._background_state["lastFeatureSyncAt"] = int(time.time())
+            self._background_state["lastFeatureSyncResult"] = result
+            self._background_state["lastFeatureSyncError"] = str(exc)
+            print(f"historical feature sync failed: {exc}")
+            return result
 
     def _schedule_outcome_refresh(self) -> None:
         with self._background_lock:
@@ -1614,12 +1681,14 @@ class PredictorService:
         next_policy["signalAgreement"] = agreement or {}
         blockers = list(next_policy.get("blockers") or [])
         if agreement and not agreement.get("pass_watch"):
+            total = PredictorService._agreement_total(agreement)
             blockers.append(
-                f"signal agreement too low: {int(agreement.get('agreed') or 0)}/5 agree ({agreement.get('direction') or 'SPLIT'})"
+                f"signal agreement too low: {int(agreement.get('agreed') or 0)}/{total} agree ({agreement.get('direction') or 'SPLIT'})"
             )
         elif for_buy and agreement and not agreement.get("pass_buy"):
+            total = PredictorService._agreement_total(agreement)
             blockers.append(
-                f"BUY needs 4/5 signal agreement; only {int(agreement.get('agreed') or 0)}/5 agree"
+                f"BUY needs 4/{total} signal agreement; only {int(agreement.get('agreed') or 0)}/{total} agree"
             )
         next_policy["blockers"] = blockers
         next_policy["allowed"] = bool(next_policy.get("allowed")) and not blockers
@@ -1662,13 +1731,18 @@ class PredictorService:
             parts.append(f"trust {status} from {source} ({samples} samples{hit_text})")
         agreement = policy.get("signalAgreement") if isinstance(policy.get("signalAgreement"), dict) else {}
         if agreement:
+            total = self._agreement_total(agreement)
             parts.append(
-                f"signal agreement {int(agreement.get('agreed') or 0)}/5 {agreement.get('direction') or 'SPLIT'}"
+                f"signal agreement {int(agreement.get('agreed') or 0)}/{total} {agreement.get('direction') or 'SPLIT'}"
             )
         blockers = policy.get("blockers") or []
         if blockers:
             parts.append("blocked by " + "; ".join(str(item) for item in blockers[:2]))
         return "Trade gate: " + "; ".join(parts) + "."
+
+    @staticmethod
+    def _agreement_total(agreement: dict[str, Any]) -> int:
+        return int(agreement.get("total") or len(agreement.get("signals") or {}) or 5)
 
     def _microstructure_snapshot(self, btc_indicators: dict[str, Any] | None = None) -> dict[str, Any]:
         cached = self._cache.get("microstructure")
@@ -1860,11 +1934,12 @@ class PredictorService:
             yes_ask_for_weights if yes_ask_for_weights is not None else market_mid if market_mid is not None else 0.5,
             price_distance_pct,
         )
+        backfill_weight = self._historical_backfill_weight(backfill_prior, horizon_minutes, price_distance_pct)
         if market_mid is None:
             components = [
                 ("strike_distance", adaptive_weights["strike_distance"], strike_probability),
                 ("rule_baseline", adaptive_weights["rule_baseline"], rule_yes),
-                ("historical_backfill", 0.10 if backfill_prior.get("available") else 0.0, backfill_prior.get("yesRate")),
+                ("historical_backfill", backfill_weight, backfill_prior.get("yesRate")),
                 ("local_price_action", adaptive_weights["price_action"], action_probability.get("yesProbability")),
                 ("history_ml", adaptive_weights["history_ml"] + (0.10 if not backfill_prior.get("available") else 0.0), feature_adjusted_yes),
             ]
@@ -1873,7 +1948,7 @@ class PredictorService:
                 ("strike_distance", adaptive_weights["strike_distance"], strike_probability),
                 ("kalshi_mid", adaptive_weights["kalshi_mid"], market_mid),
                 ("rule_baseline", adaptive_weights["rule_baseline"], rule_yes),
-                ("historical_backfill", 0.10 if backfill_prior.get("available") else 0.0, backfill_prior.get("yesRate")),
+                ("historical_backfill", backfill_weight, backfill_prior.get("yesRate")),
                 ("local_price_action", adaptive_weights["price_action"], action_probability.get("yesProbability")),
                 ("history_ml", 0.04 if backfill_prior.get("available") else adaptive_weights["history_ml"], feature_adjusted_yes),
             ]
@@ -1996,6 +2071,7 @@ class PredictorService:
                 "priceActionUpProbability": action_probability.get("upProbability"),
                 "priceActionSamples": price_action.get("samples"),
                 "blendWeights": blend_weights,
+                "historicalBackfillWeight": backfill_weight,
                 "adaptiveBlendWeights": adaptive_weights,
                 "hourlyVolatility": vol_data.get("hourlyVolatility"),
                 "volatilitySamples": vol_data.get("samples"),
@@ -2003,6 +2079,23 @@ class PredictorService:
             },
         })
         return next_forecast
+
+    def _historical_backfill_weight(self, backfill_prior: dict[str, Any], horizon_minutes: int, price_distance_pct: float) -> float:
+        if not isinstance(backfill_prior, dict) or not backfill_prior.get("available"):
+            return 0.0
+        samples = int(backfill_prior.get("samples") or 0)
+        if samples < 20:
+            return 0.06
+        weight = 0.18 if int(horizon_minutes or 15) <= 15 else 0.16
+        if samples >= 500:
+            weight += 0.08
+        elif samples >= 200:
+            weight += 0.05
+        elif samples >= 80:
+            weight += 0.02
+        if abs(float(price_distance_pct or 0.0)) <= 0.08:
+            weight += 0.03
+        return self._clamp(weight, 0.06, 0.32)
 
     def _feature_adjusted_probability(
         self,
@@ -3020,6 +3113,7 @@ class PredictorService:
         rule_yes: float | None,
         session_hour_yes: float | None,
         price_action_yes: float | None,
+        historical_yes: float | None = None,
         tolerance_pct: float = 10.0,
     ) -> dict[str, Any]:
         signals = {
@@ -3028,10 +3122,11 @@ class PredictorService:
             "rule": self._signal_probability_pct(rule_yes),
             "session_hour": self._signal_probability_pct(session_hour_yes),
             "price_action": self._signal_probability_pct(price_action_yes),
+            "historical_backfill": self._signal_probability_pct(historical_yes),
         }
         active = {key: value for key, value in signals.items() if value is not None}
         if len(active) < 2:
-            return {"agreed": 0, "required": 3, "direction": "SPLIT", "agreement_score": 0.0, "pass_watch": False, "pass_buy": False, "signals": active}
+            return {"agreed": 0, "required": 3, "total": len(active), "direction": "SPLIT", "agreement_score": 0.0, "pass_watch": False, "pass_buy": False, "signals": active}
         threshold = max(0.0, float(tolerance_pct or 10.0)) / 2.0
         yes_side = [key for key, value in active.items() if value > 50.0 + threshold]
         no_side = [key for key, value in active.items() if value < 50.0 - threshold]
@@ -3048,6 +3143,7 @@ class PredictorService:
         return {
             "agreed": agreed,
             "required": 3,
+            "total": len(active),
             "direction": direction,
             "agreement_score": round(score, 3),
             "pass_watch": agreed >= 3 and direction != "SPLIT",
@@ -3235,6 +3331,7 @@ class PredictorService:
             pricing.get("ruleBasedProbability") if pricing.get("ruleBasedProbability") is not None else outcome.get("ruleBasedProbability"),
             (pricing.get("sessionHourRate") or outcome.get("sessionHourRate") or {}).get("yesRate") if isinstance(pricing.get("sessionHourRate") or outcome.get("sessionHourRate"), dict) else None,
             pricing.get("priceActionProbability") if pricing.get("priceActionProbability") is not None else outcome.get("priceActionProbability"),
+            (pricing.get("historicalBackfillPrior") or outcome.get("historicalBackfillPrior") or {}).get("yesRate") if isinstance(pricing.get("historicalBackfillPrior") or outcome.get("historicalBackfillPrior"), dict) else None,
         )
         candidates = [
             {
@@ -3336,12 +3433,13 @@ class PredictorService:
             })
             return signal
         if not agreement.get("pass_watch"):
+            agreement_total = self._agreement_total(agreement)
             signal.update({
                 "action": "PASS",
                 "decisionLabel": "SKIP TRADE",
                 "reason": (
                     f"Signal agreement is too low for a watch or buy call: "
-                    f"{int(agreement.get('agreed') or 0)}/5 agree ({agreement.get('direction')}). "
+                    f"{int(agreement.get('agreed') or 0)}/{agreement_total} agree ({agreement.get('direction')}). "
                     f"{policy_summary}"
                 ),
                 "tradePlan": self._trade_plan("PASS", best["side"], best["probability"], best["ask"], best["maxEntryPrice"], fee, min_edge),
@@ -3372,6 +3470,7 @@ class PredictorService:
             })
             return signal
         if best["edge"] >= min_edge:
+            agreement_total = self._agreement_total(agreement)
             signal.update({
                 "action": "PASS",
                 "decisionLabel": "SKIP TRADE",
@@ -3382,7 +3481,7 @@ class PredictorService:
                     (
                         f"but the final event call is {predicted_side}. Only buy when the trade side matches the final event call. "
                         if best["side"] != predicted_side
-                        else f"but only {int(agreement.get('agreed') or 0)}/5 signals agree; BUY needs 4/5. "
+                        else f"but only {int(agreement.get('agreed') or 0)}/{agreement_total} signals agree; BUY needs 4/{agreement_total}. "
                     ) +
                     f"{policy_summary}"
                 ),

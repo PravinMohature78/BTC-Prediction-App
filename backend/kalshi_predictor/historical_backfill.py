@@ -137,6 +137,53 @@ class HistoricalBackfillJob:
         self.store.rebuild_session_hour_rates()
         return self._stored_result(days, start_ts, end_ts, markets, len(feature_rows), written, "stored-sqlite")
 
+    def run_incremental_from_store(
+        self,
+        *,
+        days: int = 30,
+        series: tuple[str, ...] = ("KXBTC15M", "KXBTCD"),
+        max_markets: int | None = 2500,
+    ) -> dict[str, Any]:
+        days = max(1, min(90, int(days or 30)))
+        series = tuple(item for item in series if item in SERIES_HORIZONS) or ("KXBTC15M", "KXBTCD")
+        now = int(time.time())
+        start_ts = now - days * 86400
+        self._status({
+            "phase": "loading-missing-stored-kalshi-markets",
+            "days": days,
+            "series": list(series),
+            "startTs": start_ts,
+            "endTs": now,
+            "missingOnly": True,
+        })
+        stored_rows = self.store.historical_markets_for_feature_backfill(
+            start_ts,
+            now,
+            series=series,
+            missing_only=True,
+            limit=max_markets,
+        )
+        markets = [self._market_from_stored_row(row) for row in stored_rows]
+        markets = self._dedupe_markets([market for market in markets if market is not None])
+        if not markets:
+            return self._stored_result(days, start_ts, now, [], 0, 0, "no-stored-markets-needing-features")
+        candle_start = min(m.close_ts - (m.horizon_minutes + 120) * 60 for m in markets)
+        candle_end = max(m.close_ts + 60 for m in markets)
+        self._status({
+            "phase": "loading-incremental-btc-candles",
+            "markets": len(markets),
+            "startTs": candle_start,
+            "endTs": candle_end,
+        })
+        candles, fetched_candles = self._load_btc_candles(candle_start, candle_end)
+        self._status({"phase": "building-incremental-feature-rows", "markets": len(markets), "candles": len(candles)})
+        feature_rows = self._feature_rows_fast(markets, candles)
+        written = self.store.record_backfill_features(feature_rows)
+        self.store.rebuild_session_hour_rates()
+        result = self._stored_result(days, start_ts, now, markets, len(feature_rows), written, "incremental-stored-sqlite")
+        result["btcCandlesFetched"] = fetched_candles
+        return result
+
     def _market_from_stored_row(self, row: dict[str, Any]) -> BackfillMarket | None:
         series_ticker = str(row.get("seriesTicker") or "").upper()
         if series_ticker not in SERIES_HORIZONS:
@@ -605,28 +652,36 @@ def fetch_binance_1m_candles_range(start_ts: int, end_ts: int, symbol: str = "BT
 
 
 def fetch_coinbase_1m_candles_range(start_ts: int, end_ts: int, product_id: str = "BTC-USD", timeout: float = 8.0) -> list[dict[str, Any]]:
-    params = urllib.parse.urlencode({
-        "granularity": 60,
-        "start": datetime.fromtimestamp(int(start_ts), timezone.utc).isoformat(),
-        "end": datetime.fromtimestamp(int(end_ts), timezone.utc).isoformat(),
-    })
-    rows = get_json(f"https://api.exchange.coinbase.com/products/{product_id}/candles?{params}", timeout=timeout)
-    candles = []
-    for row in normalize_coinbase_candles(rows if isinstance(rows, list) else []):
-        ts = _int(row.get("ts"))
-        close = _float(row.get("close"))
-        if ts is None or close is None or close <= 0:
-            continue
-        candles.append({
-            "ts": ts,
-            "open": _float(row.get("open")),
-            "high": _float(row.get("high")),
-            "low": _float(row.get("low")),
-            "close": close,
-            "volume": _float(row.get("volume")) or 0.0,
-            "source": f"coinbase-{product_id.lower()}-1m",
+    candles_by_ts: dict[int, dict[str, Any]] = {}
+    chunk_start = int(start_ts)
+    # Coinbase rejects 1-minute candle requests above 300 buckets.
+    max_chunk_seconds = 299 * 60
+    while chunk_start <= int(end_ts):
+        chunk_end = min(int(end_ts), chunk_start + max_chunk_seconds)
+        params = urllib.parse.urlencode({
+            "granularity": 60,
+            "start": datetime.fromtimestamp(chunk_start, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(chunk_end, timezone.utc).isoformat(),
         })
-    return candles
+        rows = get_json(f"https://api.exchange.coinbase.com/products/{product_id}/candles?{params}", timeout=timeout)
+        for row in normalize_coinbase_candles(rows if isinstance(rows, list) else []):
+            ts = _int(row.get("ts"))
+            close = _float(row.get("close"))
+            if ts is None or close is None or close <= 0:
+                continue
+            candles_by_ts[int(ts)] = {
+                "ts": int(ts),
+                "open": _float(row.get("open")),
+                "high": _float(row.get("high")),
+                "low": _float(row.get("low")),
+                "close": close,
+                "volume": _float(row.get("volume")) or 0.0,
+                "source": f"coinbase-{product_id.lower()}-1m",
+            }
+        chunk_start = chunk_end + 60
+        if chunk_start <= int(end_ts):
+            time.sleep(0.04)
+    return [candles_by_ts[ts] for ts in sorted(candles_by_ts)]
 
 
 def main() -> None:
@@ -639,6 +694,7 @@ def main() -> None:
     parser.add_argument("--series", default="KXBTC15M,KXBTCD", help="Comma-separated Kalshi series tickers.")
     parser.add_argument("--max-events-per-series", type=int, default=None, help="Optional safety limit while testing.")
     parser.add_argument("--from-store", action="store_true", help="Build feature rows from stored SQLite Kalshi markets and BTC candles without network calls.")
+    parser.add_argument("--incremental", action="store_true", help="Build missing stored feature rows and fetch only the BTC candles needed for those rows.")
     parser.add_argument("--include-existing", action="store_true", help="Rebuild rows even when historical_backfill_features already has that ticker.")
     parser.add_argument("--max-markets", type=int, default=None, help="Optional max stored markets to convert when --from-store is used.")
     args = parser.parse_args()
@@ -652,7 +708,13 @@ def main() -> None:
 
     job = HistoricalBackfillJob(client, store, status_callback=report)
     series = tuple(item.strip().upper() for item in args.series.split(",") if item.strip())
-    if args.from_store:
+    if args.incremental:
+        result = job.run_incremental_from_store(
+            days=args.days,
+            series=series,
+            max_markets=args.max_markets,
+        )
+    elif args.from_store:
         result = job.run_from_store(
             days=args.days,
             series=series,

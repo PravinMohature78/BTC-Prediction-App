@@ -73,9 +73,20 @@ class SignalFeatureTests(unittest.TestCase):
         split = service.check_signal_agreement(69, 54, 48, 51, 47)
         self.assertFalse(split["pass_watch"])
         self.assertEqual(split["direction"], "SPLIT")
-        yes = service.check_signal_agreement(69, 62, 66, 58, 61)
+        yes = service.check_signal_agreement(69, 62, 66, 58, 61, 64)
         self.assertTrue(yes["pass_watch"])
         self.assertEqual(yes["direction"], "YES")
+        self.assertEqual(yes["total"], 6)
+        self.assertIn("historical_backfill", yes["signals"])
+
+    def test_historical_backfill_weight_scales_with_samples(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        missing = service._historical_backfill_weight({}, 15, 0.01)
+        weak = service._historical_backfill_weight({"available": True, "samples": 12}, 15, 0.01)
+        strong = service._historical_backfill_weight({"available": True, "samples": 550}, 15, 0.01)
+        self.assertEqual(missing, 0.0)
+        self.assertLess(weak, strong)
+        self.assertGreaterEqual(strong, 0.25)
 
 
 if __name__ == "__main__":

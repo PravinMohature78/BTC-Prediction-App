@@ -67,6 +67,14 @@ const els = {
   perfVolHigh: document.querySelector("#perfVolHigh"),
   perfBets: document.querySelector("#perfBets"),
   perfWorker: document.querySelector("#perfWorker"),
+  paperPnl: document.querySelector("#paperPnl"),
+  paperPnlMeta: document.querySelector("#paperPnlMeta"),
+  paperPositivePnl: document.querySelector("#paperPositivePnl"),
+  paperPositiveMeta: document.querySelector("#paperPositiveMeta"),
+  paperTrustedPnl: document.querySelector("#paperTrustedPnl"),
+  paperTrustedMeta: document.querySelector("#paperTrustedMeta"),
+  paperSkippedPnl: document.querySelector("#paperSkippedPnl"),
+  paperSkippedMeta: document.querySelector("#paperSkippedMeta"),
   performanceRows: document.querySelector("#performanceRows"),
   dashboardHorizon: document.querySelector("#dashboardHorizon"),
   dashboardVolatility: document.querySelector("#dashboardVolatility"),
@@ -895,16 +903,48 @@ function renderPerformance(payload) {
   renderVolatilityMetric(els.perfVolNormal, "Normal vol", volatilityGroups, filteredVolatilityGroups, selectedVolatility, "normal");
   renderVolatilityMetric(els.perfVolHigh, "High vol", volatilityGroups, filteredVolatilityGroups, selectedVolatility, "high");
   els.perfBets.textContent = `BET calls: ${summary.betResolved || 0} resolved · ${formatMaybePct(summary.betHitRate)} hit`;
+  renderPaperTradeStats(payload.filteredPaperTrading || payload.paperTrading || {});
   if (els.perfWorker) {
     const lastOutcome = background.lastOutcomeSyncAt ? fmtTime.format(new Date(background.lastOutcomeSyncAt * 1000)) : "--";
     const lastPrediction = background.lastPredictionAt ? fmtTime.format(new Date(background.lastPredictionAt * 1000)) : "--";
+    const lastFeature = background.lastFeatureSyncAt ? fmtTime.format(new Date(background.lastFeatureSyncAt * 1000)) : "--";
+    const featureResult = background.lastFeatureSyncResult || {};
+    const featureText = featureResult.featureRowsWritten != null
+      ? ` · features ${lastFeature} (${Number(featureResult.featureRowsWritten || 0).toLocaleString()} rows)`
+      : ` · features ${lastFeature}`;
     els.perfWorker.textContent = background.enabled
-      ? `Background: ${background.running ? "running" : "stopped"} · outcomes ${lastOutcome} · model ${lastPrediction}`
+      ? `Background: ${background.running ? "running" : "stopped"} · outcomes ${lastOutcome} · model ${lastPrediction}${featureText}`
       : "Background: disabled";
   }
   performanceRowsAll = payload.recent || [];
   dashboardPage = payload.pagination?.page || dashboardPage;
   renderPerformancePage(payload);
+}
+
+function renderPaperTradeStats(paper = {}) {
+  const all = paper.allPricedCandidates || {};
+  const positive = paper.positiveEdgeCandidates || {};
+  const trusted = paper.trustedBuys || {};
+  const skipped = paper.skippedPositiveEdge || {};
+  setPaperMetric(els.paperPnl, els.paperPnlMeta, all, "priced candidates");
+  setPaperMetric(els.paperPositivePnl, els.paperPositiveMeta, positive, "positive-edge candidates");
+  setPaperMetric(els.paperTrustedPnl, els.paperTrustedMeta, trusted, "trusted BUY calls");
+  setPaperMetric(els.paperSkippedPnl, els.paperSkippedMeta, skipped, "skipped positive-edge candidates");
+}
+
+function setPaperMetric(valueEl, metaEl, bucket = {}, label = "candidates") {
+  if (!valueEl && !metaEl) return;
+  const count = Number(bucket.count || 0);
+  const pnl = Number(bucket.totalPnl || 0);
+  if (valueEl) {
+    valueEl.textContent = count ? formatSignedDollars(pnl) : "--";
+    valueEl.classList.toggle("positive", count > 0 && pnl > 0);
+    valueEl.classList.toggle("negative", count > 0 && pnl < 0);
+  }
+  if (metaEl) {
+    const roi = bucket.roiOnCost == null ? "--" : formatMaybePct(bucket.roiOnCost);
+    metaEl.textContent = `${count.toLocaleString()} ${label} · ${formatMaybePct(bucket.hitRate)} hit · ROI ${roi}`;
+  }
 }
 
 function normalizedDashboardHorizon() {
@@ -1050,6 +1090,7 @@ function renderPerformanceRow(row) {
   const tradeResult = row.tradeResultLabel || (row.betAction !== "BET"
     ? "Skipped; model said skip trade"
     : row.betCorrect == null ? "Pending" : `${row.betSide} · trade ${row.betCorrect ? "correct" : "miss"}`);
+  const paperResult = row.paperResultLabel || "";
   const tradeClass = row.betAction !== "BET" || row.betCorrect == null ? "pending" : row.betCorrect ? "correct" : "miss";
   const eventText = `${row.strikeLabel || "--"} ${row.ticker ? `· ${row.ticker}` : ""}`;
   const projected = row.projectedClosePrice
@@ -1075,7 +1116,7 @@ function renderPerformanceRow(row) {
       <td>${escapeHtml(action)}<small>${escapeHtml(priceParts || "No price")}</small></td>
       <td>${escapeHtml(change)}</td>
       <td><span class="${actualClass}">${escapeHtml(actual)}</span></td>
-      <td><span class="${tradeClass}">${escapeHtml(tradeResult)}</span></td>
+      <td><span class="${tradeClass}">${escapeHtml(tradeResult)}</span>${paperResult ? `<small>${escapeHtml(paperResult)}</small>` : ""}</td>
       <td>${escapeHtml(details || "--")}</td>
     </tr>
   `;
@@ -1173,6 +1214,15 @@ function fmtSignedPercent(value) {
   let pct = Number(value || 0) * 100;
   if (Math.abs(pct) < 0.05) pct = 0;
   return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
+function formatSignedDollars(value) {
+  const number = Number(value || 0);
+  const abs = Math.abs(number).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `${number >= 0 ? "+" : "-"}$${abs}`;
 }
 
 function formatAction(action, side) {

@@ -372,7 +372,10 @@ def model_votes(
 
 def ensemble_probability(models: list[dict[str, Any]], metrics: dict[str, Any]) -> dict[str, Any]:
     accuracy = _float(metrics.get("rolling30dAccuracy"))
-    history_weight = 1.15 if accuracy is not None and accuracy >= 0.55 else 0.85
+    sample_size = int(metrics.get("sampleSize") or 0)
+    history_weight = 1.35 if accuracy is not None and accuracy >= 0.55 else 1.00
+    if sample_size >= 500:
+        history_weight += 0.15
     base_weights = {
         "ridge": 1.20,
         "logistic": 1.05,
@@ -380,9 +383,9 @@ def ensemble_probability(models: list[dict[str, Any]], metrics: dict[str, Any]) 
         "moving_average": 0.65,
         "historical_bucket": history_weight,
         "session_hour": 0.70,
-        "market_implied": 0.95,
+        "market_implied": 0.85,
         "bayesian_prior": 1.05,
-        "price_action": 0.85,
+        "price_action": 0.80,
     }
     valid = [
         (model["name"], base_weights.get(model["name"], 0.5), _float(model.get("probability")))
@@ -415,7 +418,9 @@ def bayesian_posterior(
     market_weight = 0.25 if market is not None else 0.0
     if spread is not None and spread > 0.12:
         market_weight *= 0.4
-    history_weight = 0.18 if historical is not None and int(metrics.get("sampleSize") or 0) >= 20 else 0.0
+    history_weight = 0.30 if historical is not None and int(metrics.get("sampleSize") or 0) >= 20 else 0.0
+    if int(metrics.get("sampleSize") or 0) >= 500:
+        history_weight = 0.34
     time_weight = 0.15 if time_remaining is not None and time_remaining <= 5 else 0.05
     components = [(probability, 1.0)]
     if market is not None:
