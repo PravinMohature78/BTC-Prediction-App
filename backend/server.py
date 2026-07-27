@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .kalshi_predictor.http import HttpError
+from .kalshi_predictor.metrics_collector import collect_all as collect_metrics
 from .kalshi_predictor.service import PredictorService
 from .kalshi_predictor.settings import load_settings
 
@@ -29,6 +30,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/health":
                 self._json(SERVICE.health())
+            elif parsed.path == "/metrics":
+                self._text(collect_metrics(
+                    SETTINGS.database_path,
+                    cache_dir=str(SETTINGS.cache_dir),
+                    event_fee_dollars=SETTINGS.event_fee_dollars,
+                    background=SERVICE.background_status(),
+                ))
             elif parsed.path == "/api/markets":
                 self._json(SERVICE.markets())
             elif parsed.path == "/api/predict":
@@ -114,6 +122,15 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _text(self, payload: str, status: int = 200) -> None:
+        body = payload.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
