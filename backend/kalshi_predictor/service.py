@@ -304,8 +304,10 @@ class PredictorService:
                 "mode": f"{base.get('mode', 'model')}-locked-live-spot",
                 "market": market,
                 "liveForecasts": live_forecasts,
-                "recommendation": self._money_recommendation(live_forecasts_full or forecasts),
-                "recommendationsByHorizon": self._recommendations_by_horizon(live_forecasts_full or forecasts),
+                "decisionHorizonMinutes": 15,
+                "decisionMode": "15m-earning-60m-context",
+                "recommendation": self._money_recommendation(self._decision_forecasts(forecasts)),
+                "recommendationsByHorizon": self._recommendations_by_horizon(forecasts),
                 "learning": self.learning.status(),
                 "pastData": base.get("pastData") or self._past_outcome_stats(),
             })
@@ -320,11 +322,13 @@ class PredictorService:
                 stale = time.time() - cached["created"] >= self.settings.cache_ttl_seconds
                 if stale:
                     self._schedule_prediction_refresh()
-                return {**cached["payload"], "cache": "stale-hit" if stale else "hit", "backgroundRefresh": stale}
+                payload = self._with_decision_focus(cached["payload"])
+                return {**payload, "cache": "stale-hit" if stale else "hit", "backgroundRefresh": stale}
             snapshot = self._load_snapshot()
             if snapshot:
                 generated_at = int(snapshot.get("generatedAt") or 0)
                 stale = time.time() - generated_at >= self.settings.cache_ttl_seconds
+                snapshot = self._with_decision_focus(snapshot)
                 self._cache[cache_key] = {"created": generated_at or time.time(), "payload": snapshot}
                 if stale:
                     self._schedule_prediction_refresh()
@@ -352,7 +356,7 @@ class PredictorService:
         forecasts = self._attach_price_action(forecasts, price_action)
         forecasts = self._attach_contracts(forecasts, btc_price, btc_indicators, microstructure, anomaly_guard, session_hour_rate)
         forecasts = self._apply_event_locks(forecasts)
-        recommendation = self._money_recommendation(forecasts)
+        recommendation = self._money_recommendation(self._decision_forecasts(forecasts))
         recommendations_by_horizon = self._recommendations_by_horizon(forecasts)
         payload = {
             "mode": model_mode,
@@ -394,6 +398,8 @@ class PredictorService:
                 "lastTs": None,
             },
             "forecasts": forecasts,
+            "decisionHorizonMinutes": 15,
+            "decisionMode": "15m-earning-60m-context",
             "recommendation": recommendation,
             "recommendationsByHorizon": recommendations_by_horizon,
             "learning": learning_status,
@@ -408,8 +414,29 @@ class PredictorService:
         self._record_prediction(payload)
         self._record_professional_history(payload)
         self._sync_database_from_log()
+        payload = self._with_decision_focus(payload)
         self._cache[cache_key] = {"created": time.time(), "payload": payload}
         return {**payload, "cache": "miss"}
+
+    def _with_decision_focus(self, payload: dict[str, Any]) -> dict[str, Any]:
+        forecasts = payload.get("forecasts") if isinstance(payload, dict) else None
+        if not isinstance(forecasts, list) or not forecasts:
+            return payload
+        next_payload = dict(payload)
+        next_payload["decisionHorizonMinutes"] = 15
+        next_payload["decisionMode"] = "15m-earning-60m-context"
+        next_payload["recommendation"] = self._money_recommendation(self._decision_forecasts(forecasts))
+        if not isinstance(next_payload.get("recommendationsByHorizon"), dict):
+            next_payload["recommendationsByHorizon"] = self._recommendations_by_horizon(forecasts)
+        return next_payload
+
+    @staticmethod
+    def _decision_forecasts(forecasts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        primary = [
+            forecast for forecast in forecasts
+            if int(forecast.get("horizonMinutes") or 0) == 15
+        ]
+        return primary or forecasts[:1]
 
     def _query_horizon(self, text: str) -> int | None:
         if re.search(r"\b15\s*(m|min|minute|minutes)\b", text):
@@ -577,6 +604,7 @@ class PredictorService:
             self.store.rebuild_session_hour_rates()
             self._background_state["seededResolvedRows"] = seeded.get("resolvedRows")
             self._background_state["seededHistoricalRows"] = seeded.get("historicalRows")
+            self._background_state["forecastRowsResolved"] = seeded.get("forecastRowsResolved")
         except Exception as exc:  # noqa: BLE001
             print(f"database historical seed failed: {exc}")
 
@@ -1470,6 +1498,147 @@ class PredictorService:
             "timeToCloseBucket": bucket,
         }
 
+    def _trade_ev_stats(
+        self,
+        horizon: int,
+        side: str,
+        ask: float | None,
+        minutes_to_close: float,
+        volatility_regime: str,
+        fee: float,
+    ) -> dict[str, Any]:
+        ask_value = self._float(ask)
+        ask_bucket = self._ask_price_bucket(ask_value)
+        time_bucket = self._time_to_close_bucket(minutes_to_close)
+        side = str(side or "").upper()
+        rows = []
+        for row in self._trade_performance_rows():
+            row_side = str(row.get("betSide") or "").upper()
+            row_ask = self._float(row.get("betAsk"))
+            actual = row.get("actual")
+            if (
+                int(row.get("horizonMinutes") or 0) != int(horizon or 0)
+                or row_side != side
+                or row_ask is None
+                or row_ask <= 0
+                or row_ask >= 1
+                or actual not in (0, 1)
+            ):
+                continue
+            row_minutes = self._row_minutes_to_close(row)
+            row_time_bucket = self._time_to_close_bucket(row_minutes if row_minutes is not None else float(horizon or 0))
+            row_volatility = str(row.get("volatilityRegime") or "unknown").lower()
+            if row_volatility not in {"quiet", "normal", "high"}:
+                row_volatility = "unknown"
+            won = (side == "YES" and actual == 1) or (side == "NO" and actual == 0)
+            cost = row_ask + fee
+            rows.append({
+                "ask": row_ask,
+                "askBucket": self._ask_price_bucket(row_ask),
+                "timeBucket": row_time_bucket,
+                "volatilityRegime": row_volatility,
+                "won": won,
+                "cost": cost,
+                "pnl": (1.0 if won else 0.0) - cost,
+            })
+
+        exact_rows = [
+            row for row in rows
+            if row["askBucket"] == ask_bucket
+            and row["timeBucket"] == time_bucket
+            and row["volatilityRegime"] == volatility_regime
+        ]
+        price_rows = [row for row in rows if row["askBucket"] == ask_bucket]
+        side_rows = rows
+        scopes = [
+            ("exact_price_time_vol", exact_rows, 12),
+            ("price_bucket", price_rows, 20),
+            ("side_history", side_rows, 30),
+        ]
+        selected_name = "collecting"
+        selected_rows: list[dict[str, Any]] = []
+        selected_min_samples = 20
+        for name, scoped_rows, min_samples in scopes:
+            if len(scoped_rows) >= min_samples:
+                selected_name = name
+                selected_rows = scoped_rows
+                selected_min_samples = min_samples
+                break
+        if not selected_rows:
+            selected_name, selected_rows, selected_min_samples = max(scopes, key=lambda item: len(item[1]))
+
+        selected = self._trade_ev_bucket(selected_rows)
+        avg_pnl = self._float(selected.get("avgPnl"))
+        return {
+            "side": side,
+            "ask": ask_value,
+            "askBucket": ask_bucket,
+            "timeToCloseBucket": time_bucket,
+            "volatilityRegime": volatility_regime,
+            "selectedScope": selected_name,
+            "minSamples": selected_min_samples,
+            "sufficient": int(selected.get("samples") or 0) >= selected_min_samples,
+            "profitable": avg_pnl is not None and avg_pnl > 0,
+            "clearsFeeBuffer": avg_pnl is not None and avg_pnl >= fee,
+            **selected,
+            "exact": self._trade_ev_bucket(exact_rows),
+            "priceBucket": self._trade_ev_bucket(price_rows),
+            "sideHistory": self._trade_ev_bucket(side_rows),
+        }
+
+    def _trade_ev_bucket(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        count = len(rows)
+        if not count:
+            return {
+                "samples": 0,
+                "wins": 0,
+                "losses": 0,
+                "hitRate": None,
+                "totalPnl": 0,
+                "avgPnl": None,
+                "totalCost": 0,
+                "roiOnCost": None,
+                "avgAsk": None,
+            }
+        wins = sum(1 for row in rows if row.get("won"))
+        total_pnl = sum(float(row.get("pnl") or 0.0) for row in rows)
+        total_cost = sum(float(row.get("cost") or 0.0) for row in rows)
+        avg_ask = sum(float(row.get("ask") or 0.0) for row in rows) / count
+        return {
+            "samples": count,
+            "wins": wins,
+            "losses": count - wins,
+            "hitRate": wins / count,
+            "totalPnl": round(total_pnl, 4),
+            "avgPnl": round(total_pnl / count, 4),
+            "totalCost": round(total_cost, 4),
+            "roiOnCost": round(total_pnl / total_cost, 4) if total_cost > 0 else None,
+            "avgAsk": round(avg_ask, 4),
+        }
+
+    @staticmethod
+    def _ask_price_bucket(ask: float | None) -> str:
+        if ask is None:
+            return "unknown"
+        cents = max(0.0, min(100.0, float(ask) * 100.0))
+        if cents < 5:
+            return "1-5c"
+        if cents < 10:
+            return "5-10c"
+        if cents < 20:
+            return "10-20c"
+        if cents < 35:
+            return "20-35c"
+        if cents < 50:
+            return "35-50c"
+        if cents < 65:
+            return "50-65c"
+        if cents < 80:
+            return "65-80c"
+        if cents < 95:
+            return "80-95c"
+        return "95-99c"
+
     def _trade_quality_policy(
         self,
         forecast: dict[str, Any],
@@ -1504,6 +1673,8 @@ class PredictorService:
         volatility_stats = stats.get("volatility") or {}
         trade_stats = stats.get("trade") or {}
         side_trade_stats = stats.get("sideTrade") or {}
+        ask = self._float(best.get("ask"))
+        ev_stats = self._trade_ev_stats(horizon, side, ask, minutes, volatility_regime, fee)
         trust_gate = {
             "status": "collecting",
             "source": "resolved-history",
@@ -1596,12 +1767,73 @@ class PredictorService:
             min_edge += 0.025
             blockers.append(f"recent BUY {side} calls are below the side-specific trust threshold")
 
+        ev_samples = int(ev_stats.get("samples") or 0)
+        ev_min_samples = int(ev_stats.get("minSamples") or 0)
+        ev_avg_pnl = self._float(ev_stats.get("avgPnl"))
+        if ask is not None:
+            if not ev_stats.get("sufficient"):
+                min_edge += 0.035
+                blockers.append(
+                    f"not enough same-price P&L history for BUY {side} in the {ev_stats.get('askBucket')} ask bucket "
+                    f"({ev_samples}/{ev_min_samples} samples)"
+                )
+            elif ev_avg_pnl is None or ev_avg_pnl <= 0:
+                min_edge += 0.06
+                blockers.append(
+                    f"similar BUY {side} trades in the {ev_stats.get('selectedScope')} bucket have negative net P&L after fees"
+                )
+            elif ev_avg_pnl < fee:
+                min_edge += 0.035
+                blockers.append(
+                    f"similar BUY {side} trades only average ${ev_avg_pnl:+.2f} per contract, below the fee buffer"
+                )
+            else:
+                notes.append(
+                    f"similar BUY {side} trades average ${ev_avg_pnl:+.2f} per contract after fees"
+                )
+
         backfill_prior = (
             forecast.get("historicalBackfillPrior")
             or pricing.get("historicalBackfillPrior")
             or ((forecast.get("eventOutcome") or {}).get("historicalBackfillPrior") if isinstance(forecast.get("eventOutcome"), dict) else None)
             or {}
         )
+        historical_feature_model = (
+            forecast.get("historicalFeatureModel")
+            if isinstance(forecast.get("historicalFeatureModel"), dict)
+            else pricing.get("historicalFeatureModel")
+            if isinstance(pricing.get("historicalFeatureModel"), dict)
+            else (
+                (forecast.get("eventOutcome") or {}).get("historicalFeatureModel")
+                if isinstance(forecast.get("eventOutcome"), dict)
+                and isinstance((forecast.get("eventOutcome") or {}).get("historicalFeatureModel"), dict)
+                else {}
+            )
+        )
+        historical_feature_ev = self._historical_feature_ev_gate(historical_feature_model, side, ask, fee)
+        if historical_feature_ev.get("available"):
+            hist_edge = self._float(historical_feature_ev.get("edge"))
+            validation = historical_feature_ev.get("validation") if isinstance(historical_feature_ev.get("validation"), dict) else {}
+            validation_samples = int(validation.get("samples") or 0)
+            validation_hit = self._float(validation.get("hitRate"))
+            validation_brier = self._float(validation.get("brierScore"))
+            if validation_samples >= 30 and validation_hit is not None and validation_hit < 0.53:
+                min_edge += 0.035
+                blockers.append("historical feature model validation is below the real-money trust threshold")
+            elif validation_samples >= 30 and validation_brier is not None and validation_brier > 0.24:
+                min_edge += 0.025
+                notes.append("historical feature model calibration is weak")
+            if hist_edge is None or hist_edge <= 0:
+                min_edge += 0.04
+                blockers.append(f"historical feature model does not show positive fee-adjusted EV for BUY {side}")
+            elif hist_edge < fee:
+                min_edge += 0.025
+                blockers.append(f"historical feature edge for BUY {side} is below the {fee:.0%} fee buffer")
+            else:
+                notes.append(f"historical feature EV ${hist_edge:+.2f}/contract for BUY {side}")
+        elif ask is not None:
+            min_edge += 0.015
+            notes.append("historical feature model is still collecting enough examples")
         if not backfill_prior.get("available"):
             min_edge += 0.01
             notes.append("no similar historical backfill sample yet")
@@ -1673,6 +1905,53 @@ class PredictorService:
             "sideTradeSamples": int(side_trade_stats.get("samples") or 0),
             "sideTradeHitRate": side_trade_stats.get("hitRate"),
             "modelTrust": trust_gate,
+            "evGate": ev_stats,
+            "historicalFeatureEV": historical_feature_ev,
+        }
+
+    def _historical_feature_ev_gate(
+        self,
+        historical_feature_model: dict[str, Any],
+        side: str,
+        ask: float | None,
+        fee: float,
+    ) -> dict[str, Any]:
+        ask_value = self._float(ask)
+        if not isinstance(historical_feature_model, dict) or not historical_feature_model.get("available"):
+            return {
+                "available": False,
+                "source": "historical_feature_model",
+                "reason": "model unavailable",
+                "ask": ask_value,
+                "side": str(side or "").upper() or "NONE",
+            }
+        yes_probability = self._float(historical_feature_model.get("yesProbability"))
+        if yes_probability is None or ask_value is None:
+            return {
+                "available": False,
+                "source": "historical_feature_model",
+                "reason": "missing probability or ask",
+                "ask": ask_value,
+                "side": str(side or "").upper() or "NONE",
+                "yesProbability": yes_probability,
+            }
+        clean_side = str(side or "").upper()
+        side_probability = yes_probability if clean_side == "YES" else 1.0 - yes_probability
+        edge = side_probability - ask_value - max(0.0, float(fee or 0.0))
+        return {
+            "available": True,
+            "source": "historical_feature_model",
+            "side": clean_side,
+            "ask": ask_value,
+            "fee": max(0.0, float(fee or 0.0)),
+            "yesProbability": yes_probability,
+            "sideProbability": side_probability,
+            "edge": round(edge, 4),
+            "profitable": edge > 0,
+            "clearsFeeBuffer": edge >= max(0.0, float(fee or 0.0)),
+            "samples": int(historical_feature_model.get("samples") or 0),
+            "trainedSamples": int(historical_feature_model.get("trainedSamples") or 0),
+            "validation": historical_feature_model.get("validation") if isinstance(historical_feature_model.get("validation"), dict) else {},
         }
 
     @staticmethod
@@ -1729,6 +2008,23 @@ class PredictorService:
             samples = int(trust.get("samples") or 0)
             hit_text = f", {hit * 100:.1f}% hit" if hit is not None else ""
             parts.append(f"trust {status} from {source} ({samples} samples{hit_text})")
+        ev_gate = policy.get("evGate") if isinstance(policy.get("evGate"), dict) else {}
+        if ev_gate:
+            samples = int(ev_gate.get("samples") or 0)
+            min_samples = int(ev_gate.get("minSamples") or 0)
+            avg_pnl = self._float(ev_gate.get("avgPnl"))
+            scope = str(ev_gate.get("selectedScope") or "price-history").replace("_", " ")
+            if avg_pnl is not None:
+                parts.append(f"{scope} P&L ${avg_pnl:+.2f}/contract on {samples}/{min_samples} samples")
+            else:
+                parts.append(f"{scope} P&L collecting ({samples}/{min_samples} samples)")
+        feature_ev = policy.get("historicalFeatureEV") if isinstance(policy.get("historicalFeatureEV"), dict) else {}
+        if feature_ev and feature_ev.get("available"):
+            edge = self._float(feature_ev.get("edge"))
+            side = str(feature_ev.get("side") or "")
+            samples = int(feature_ev.get("samples") or 0)
+            if edge is not None:
+                parts.append(f"historical-feature EV ${edge:+.2f}/contract for BUY {side} on {samples} examples")
         agreement = policy.get("signalAgreement") if isinstance(policy.get("signalAgreement"), dict) else {}
         if agreement:
             total = self._agreement_total(agreement)
@@ -1905,6 +2201,17 @@ class PredictorService:
             price_distance_pct,
             self._float(indicators.get("return5m")),
         )
+        price_action = forecast.get("priceAction") or {}
+        historical_feature_model = self.store.historical_feature_prediction(
+            int(forecast.get("horizonMinutes") or 15),
+            self._historical_feature_input(
+                price_distance_pct,
+                indicators,
+                price_action,
+                vol_data,
+                microstructure,
+            ),
+        )
         feature_adjusted_yes, feature_factors = self._feature_adjusted_probability(
             model_yes,
             price_distance_pct,
@@ -1915,7 +2222,6 @@ class PredictorService:
             microstructure,
             session_hour_rate,
         )
-        price_action = forecast.get("priceAction") or {}
         action_probability = self._price_action_contract_probability(price_action, current_price, strike, int(forecast.get("horizonMinutes") or 15), minutes, vol_data)
         volatility_profile = self._volatility_profile(indicators, microstructure, {**price_action, **action_probability}, anomaly_guard)
         rule_yes = self._rule_based_probability(
@@ -1935,10 +2241,12 @@ class PredictorService:
             price_distance_pct,
         )
         backfill_weight = self._historical_backfill_weight(backfill_prior, horizon_minutes, price_distance_pct)
+        feature_model_weight = self._historical_feature_weight(historical_feature_model, horizon_minutes, price_distance_pct)
         if market_mid is None:
             components = [
                 ("strike_distance", adaptive_weights["strike_distance"], strike_probability),
                 ("rule_baseline", adaptive_weights["rule_baseline"], rule_yes),
+                ("historical_feature_ml", feature_model_weight, historical_feature_model.get("yesProbability")),
                 ("historical_backfill", backfill_weight, backfill_prior.get("yesRate")),
                 ("local_price_action", adaptive_weights["price_action"], action_probability.get("yesProbability")),
                 ("history_ml", adaptive_weights["history_ml"] + (0.10 if not backfill_prior.get("available") else 0.0), feature_adjusted_yes),
@@ -1948,6 +2256,7 @@ class PredictorService:
                 ("strike_distance", adaptive_weights["strike_distance"], strike_probability),
                 ("kalshi_mid", adaptive_weights["kalshi_mid"], market_mid),
                 ("rule_baseline", adaptive_weights["rule_baseline"], rule_yes),
+                ("historical_feature_ml", feature_model_weight, historical_feature_model.get("yesProbability")),
                 ("historical_backfill", backfill_weight, backfill_prior.get("yesRate")),
                 ("local_price_action", adaptive_weights["price_action"], action_probability.get("yesProbability")),
                 ("history_ml", 0.04 if backfill_prior.get("available") else adaptive_weights["history_ml"], feature_adjusted_yes),
@@ -1966,7 +2275,11 @@ class PredictorService:
             market_yes=market_mid,
             strike_yes=strike_probability,
             action_yes=action_probability.get("yesProbability"),
-            historical_yes=self._float(backfill_prior.get("yesRate")) or self._float((forecast.get("pastData") or {}).get("prior")),
+            historical_yes=(
+                self._float(historical_feature_model.get("yesProbability"))
+                or self._float(backfill_prior.get("yesRate"))
+                or self._float((forecast.get("pastData") or {}).get("prior"))
+            ),
             performance_rows=self._professional_performance_rows(),
             event_fee=max(0.0, float(self.settings.event_fee_dollars or 0.0)),
             generated_at=int(time.time()),
@@ -1996,6 +2309,7 @@ class PredictorService:
             "anomalyGuard": anomaly_guard,
             "sessionHourRate": session_hour_rate,
             "historicalBackfillPrior": backfill_prior,
+            "historicalFeatureModel": historical_feature_model,
             "featureFactors": feature_factors,
             "volatilityRegime": volatility_profile.get("regime"),
             "volatilityProfile": volatility_profile,
@@ -2033,6 +2347,7 @@ class PredictorService:
             "anomalyGuard": anomaly_guard,
             "sessionHourRate": session_hour_rate,
             "historicalBackfillPrior": backfill_prior,
+            "historicalFeatureModel": historical_feature_model,
             "confidenceInterval": confidence_interval,
             "btcIndicators": indicators,
             "volatilityRegime": volatility_profile.get("regime"),
@@ -2061,6 +2376,7 @@ class PredictorService:
                 "anomalyGuard": anomaly_guard,
                 "sessionHourRate": session_hour_rate,
                 "historicalBackfillPrior": backfill_prior,
+                "historicalFeatureModel": historical_feature_model,
                 "volatilityRegime": volatility_profile.get("regime"),
                 "volatilityProfile": volatility_profile,
                 "confidenceInterval": confidence_interval,
@@ -2072,6 +2388,7 @@ class PredictorService:
                 "priceActionSamples": price_action.get("samples"),
                 "blendWeights": blend_weights,
                 "historicalBackfillWeight": backfill_weight,
+                "historicalFeatureWeight": feature_model_weight,
                 "adaptiveBlendWeights": adaptive_weights,
                 "hourlyVolatility": vol_data.get("hourlyVolatility"),
                 "volatilitySamples": vol_data.get("samples"),
@@ -2096,6 +2413,75 @@ class PredictorService:
         if abs(float(price_distance_pct or 0.0)) <= 0.08:
             weight += 0.03
         return self._clamp(weight, 0.06, 0.32)
+
+    def _historical_feature_input(
+        self,
+        price_distance_pct: float,
+        indicators: dict[str, Any],
+        price_action: dict[str, Any],
+        vol_data: dict[str, Any],
+        microstructure: dict[str, Any],
+    ) -> dict[str, Any]:
+        indicators = indicators or {}
+        price_action = price_action or {}
+        microstructure = microstructure or {}
+        returns = price_action.get("returns") if isinstance(price_action.get("returns"), dict) else {}
+        horizons = price_action.get("horizons") if isinstance(price_action.get("horizons"), dict) else {}
+        h15 = horizons.get("15") if isinstance(horizons.get("15"), dict) else {}
+        h60 = horizons.get("60") if isinstance(horizons.get("60"), dict) else {}
+        volume_spike = microstructure.get("volumeSpike") if isinstance(microstructure.get("volumeSpike"), dict) else {}
+        if not volume_spike:
+            volume_spike = indicators.get("volumeSpike") if isinstance(indicators.get("volumeSpike"), dict) else {}
+        return {
+            "predictionTs": int(time.time()),
+            "priceDistancePct": price_distance_pct,
+            "return1m": self._float(indicators.get("return1m")) or self._float(returns.get("1m")),
+            "return5m": self._float(indicators.get("return5m")) or self._float(returns.get("5m")),
+            "return15m": self._float(returns.get("15m")),
+            "return60m": self._float(returns.get("60m")),
+            "realizedVol15m": self._float(h15.get("sigma")) or self._float(vol_data.get("hourlyVolatility")),
+            "realizedVol60m": self._float(h60.get("sigma")) or self._float(vol_data.get("hourlyVolatility")),
+            "rsi14": self._float(indicators.get("rsi14")),
+            "macdHist": self._float(indicators.get("macdHist")),
+            "bollingerB": self._float(microstructure.get("bollingerB")) or self._float(indicators.get("bollingerB")),
+            "vwapDeviationPct": self._float(microstructure.get("vwapDeviationPct")) or self._float(indicators.get("vwapDeviationPct")),
+            "volumeSpikeMultiplier": self._float(volume_spike.get("multiplier")),
+        }
+
+    def _historical_feature_weight(
+        self,
+        historical_feature_model: dict[str, Any],
+        horizon_minutes: int,
+        price_distance_pct: float,
+    ) -> float:
+        if not isinstance(historical_feature_model, dict) or not historical_feature_model.get("available"):
+            return 0.0
+        validation = historical_feature_model.get("validation") if isinstance(historical_feature_model.get("validation"), dict) else {}
+        hit_rate = self._float(validation.get("hitRate"))
+        brier = self._float(validation.get("brierScore"))
+        samples = int(historical_feature_model.get("samples") or 0)
+        weight = 0.20 if int(horizon_minutes or 15) <= 15 else 0.17
+        if samples >= 3000:
+            weight += 0.06
+        elif samples >= 1000:
+            weight += 0.04
+        elif samples >= 300:
+            weight += 0.02
+        if hit_rate is not None:
+            if hit_rate >= 0.62:
+                weight += 0.07
+            elif hit_rate >= 0.58:
+                weight += 0.04
+            elif hit_rate < 0.53:
+                weight *= 0.55
+        if brier is not None:
+            if brier <= 0.19:
+                weight += 0.03
+            elif brier > 0.235:
+                weight *= 0.65
+        if abs(float(price_distance_pct or 0.0)) <= 0.08:
+            weight += 0.02
+        return self._clamp(weight, 0.04, 0.36)
 
     def _feature_adjusted_probability(
         self,
@@ -2221,11 +2607,44 @@ class PredictorService:
         if current_contract.get("eventTicker") and contract.get("eventTicker") != current_contract.get("eventTicker"):
             contract = current_contract
         outcome = dict(forecast.get("eventOutcome") or {})
-        yes = self._float(outcome.get("yesProbability", forecast.get("yesProbability"))) or 0.5
+        minutes = self._minutes_to_close(contract, horizon)
+        locked_yes = self._clamp(
+            self._float(outcome.get("yesProbability", forecast.get("yesProbability"))) or 0.5,
+            0.01,
+            0.99,
+        )
+        live_strike_yes, vol_data = self._strike_probability(current_price, float(contract.get("strike") or strike), minutes)
+        action_probability = self._price_action_contract_probability(
+            forecast.get("priceAction") or {},
+            current_price,
+            float(contract.get("strike") or strike),
+            horizon,
+            minutes,
+            vol_data,
+        )
+        market_mid = self._market_mid(contract)
+        yes, live_weights = self._weighted_probability([
+            ("current_distance", 0.48, live_strike_yes),
+            ("local_price_action", 0.22, action_probability.get("yesProbability")),
+            ("kalshi_mid", 0.20, market_mid),
+            ("first_call_prior", 0.10, locked_yes),
+        ])
         yes = self._clamp(yes, 0.01, 0.99)
         outcome.update(self._event_outcome_from_yes(yes))
-        minutes = self._minutes_to_close(contract, horizon)
-        projected = self._projected_close(current_price, minutes, yes, self._btc_volatility(), forecast.get("priceAction") or None)
+        outcome.update({
+            "lockedFirstYesProbability": locked_yes,
+            "liveStrikeProbability": live_strike_yes,
+            "marketMidProbability": market_mid,
+            "priceActionProbability": action_probability.get("yesProbability"),
+            "liveDiagnosticWeights": live_weights,
+        })
+        projected = self._projected_close(
+            current_price,
+            minutes,
+            yes,
+            vol_data,
+            action_probability if action_probability.get("available") else None,
+        )
         volatility_profile = self._forecast_volatility_profile(forecast)
         pricing = dict(forecast.get("contractPricing") or {})
         pricing.update({
@@ -2233,6 +2652,12 @@ class PredictorService:
             "strike": contract.get("strike") or strike,
             "minutesToClose": minutes,
             "projectedClose": projected,
+            "liveDiagnosticProbability": yes,
+            "lockedFirstYesProbability": locked_yes,
+            "liveStrikeProbability": live_strike_yes,
+            "marketMidProbability": market_mid,
+            "priceActionProbability": action_probability.get("yesProbability"),
+            "liveDiagnosticWeights": live_weights,
             "volatilityRegime": volatility_profile.get("regime"),
             "volatilityProfile": volatility_profile,
         })
@@ -2257,7 +2682,7 @@ class PredictorService:
             "eventOutcome": outcome,
             "contractPricing": pricing,
             "liveSpotUpdatedAt": int(time.time()),
-            "liveSpotMode": "locked-event-call-current-quotes",
+            "liveSpotMode": "current-btc-single-target-diagnostic",
         })
         live_forecast["betSignal"] = self._bet_signal(live_forecast)
         return live_forecast
@@ -2406,6 +2831,17 @@ class PredictorService:
         forecast = self._normalize_trade_wording(forecast)
         selected = forecast.get("selectedContract") or forecast.get("contract") or {}
         outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+        pricing = forecast.get("contractPricing") if isinstance(forecast.get("contractPricing"), dict) else {}
+        historical_feature_model = (
+            forecast.get("historicalFeatureModel")
+            if isinstance(forecast.get("historicalFeatureModel"), dict)
+            else outcome.get("historicalFeatureModel")
+            if isinstance(outcome.get("historicalFeatureModel"), dict)
+            else pricing.get("historicalFeatureModel")
+            if isinstance(pricing.get("historicalFeatureModel"), dict)
+            else None
+        )
+        historical_feature_summary = self._compact_historical_feature_model(historical_feature_model)
         selected_contract = {
             "available": selected.get("available"),
             "ticker": selected.get("ticker"),
@@ -2433,6 +2869,7 @@ class PredictorService:
             "projectedClose": forecast.get("projectedClose"),
             "volatilityRegime": forecast.get("volatilityRegime"),
             "volatilityProfile": forecast.get("volatilityProfile"),
+            "historicalFeatureModel": historical_feature_summary,
             "eventOutcome": {
                 "yesProbability": outcome.get("yesProbability", forecast.get("yesProbability")),
                 "noProbability": outcome.get("noProbability", forecast.get("noProbability")),
@@ -2441,6 +2878,7 @@ class PredictorService:
                 "learningMode": outcome.get("learningMode"),
                 "trainedSamples": outcome.get("trainedSamples"),
                 "volatilityRegime": outcome.get("volatilityRegime", forecast.get("volatilityRegime")),
+                "historicalFeatureModel": historical_feature_summary,
             },
             "betSignal": forecast.get("betSignal"),
             "selectedContract": selected_contract,
@@ -2452,6 +2890,29 @@ class PredictorService:
             "strikeLadderBest": forecast.get("strikeLadderBest"),
             "liveSpotUpdatedAt": forecast.get("liveSpotUpdatedAt"),
             "liveSpotMode": forecast.get("liveSpotMode"),
+        }
+
+    @staticmethod
+    def _compact_historical_feature_model(model: Any) -> dict[str, Any] | None:
+        if not isinstance(model, dict):
+            return None
+        validation = model.get("validation") if isinstance(model.get("validation"), dict) else {}
+        return {
+            "available": bool(model.get("available")),
+            "source": model.get("source"),
+            "yesProbability": model.get("yesProbability"),
+            "rawYesProbability": model.get("rawYesProbability"),
+            "shrinkageStrength": model.get("shrinkageStrength"),
+            "samples": model.get("samples"),
+            "trainedSamples": model.get("trainedSamples"),
+            "validation": {
+                "samples": validation.get("samples"),
+                "hitRate": validation.get("hitRate"),
+                "brierScore": validation.get("brierScore"),
+                "yesRate": validation.get("yesRate"),
+            },
+            "updatedAt": model.get("updatedAt"),
+            "reason": model.get("reason"),
         }
 
     def _normalize_trade_wording(self, forecast: dict[str, Any]) -> dict[str, Any]:
@@ -3325,13 +3786,36 @@ class PredictorService:
         no_gross_edge = None if no_ask is None else trade_no - no_ask
         yes_edge = self.fee_adjusted_edge(trade_yes, yes_ask, no_ask, fee, "YES")
         no_edge = self.fee_adjusted_edge(trade_yes, yes_ask, no_ask, fee, "NO")
+        historical_feature_model = (
+            pricing.get("historicalFeatureModel")
+            if isinstance(pricing.get("historicalFeatureModel"), dict)
+            else outcome.get("historicalFeatureModel")
+            if isinstance(outcome.get("historicalFeatureModel"), dict)
+            else forecast.get("historicalFeatureModel")
+            if isinstance(forecast.get("historicalFeatureModel"), dict)
+            else {}
+        )
+        historical_backfill = (
+            pricing.get("historicalBackfillPrior")
+            if isinstance(pricing.get("historicalBackfillPrior"), dict)
+            else outcome.get("historicalBackfillPrior")
+            if isinstance(outcome.get("historicalBackfillPrior"), dict)
+            else forecast.get("historicalBackfillPrior")
+            if isinstance(forecast.get("historicalBackfillPrior"), dict)
+            else {}
+        )
+        historical_signal_yes = (
+            self._float(historical_feature_model.get("yesProbability"))
+            if historical_feature_model.get("available")
+            else self._float(historical_backfill.get("yesRate"))
+        )
         agreement = self.check_signal_agreement(
             posterior_yes,
             calibrated_yes,
             pricing.get("ruleBasedProbability") if pricing.get("ruleBasedProbability") is not None else outcome.get("ruleBasedProbability"),
             (pricing.get("sessionHourRate") or outcome.get("sessionHourRate") or {}).get("yesRate") if isinstance(pricing.get("sessionHourRate") or outcome.get("sessionHourRate"), dict) else None,
             pricing.get("priceActionProbability") if pricing.get("priceActionProbability") is not None else outcome.get("priceActionProbability"),
-            (pricing.get("historicalBackfillPrior") or outcome.get("historicalBackfillPrior") or {}).get("yesRate") if isinstance(pricing.get("historicalBackfillPrior") or outcome.get("historicalBackfillPrior"), dict) else None,
+            historical_signal_yes,
         )
         candidates = [
             {
@@ -3698,19 +4182,24 @@ class PredictorService:
                 "detail": f"{signal.get('reason')} Horizon: {horizon}m.",
                 "className": "wait",
             }
-        yes15 = forecasts[0]["yesProbability"] * 100
-        yes60 = forecasts[-1]["yesProbability"] * 100
-        avg_yes = (yes15 + yes60) / 2
+        horizon_label = "selected"
+        if len(forecasts) == 1:
+            horizon = int(forecasts[0].get("horizonMinutes") or 0)
+            horizon_label = "15m single-target" if horizon == 15 else f"{horizon}m"
+        avg_yes = (
+            sum(float(forecast.get("yesProbability") or 0.5) for forecast in forecasts)
+            / max(1, len(forecasts))
+        ) * 100
         if avg_yes >= 62:
             return {
                 "action": "SKIP TRADE",
-                "detail": "Model leans YES, but there is no trusted executable BUY signal after prices, fees, and history checks.",
+                "detail": f"{horizon_label} model leans YES, but there is no trusted executable BUY signal after prices, fees, and history checks.",
                 "className": "wait",
             }
         if avg_yes <= 38:
             return {
                 "action": "SKIP TRADE",
-                "detail": "Model leans NO, but there is no trusted executable BUY signal after prices, fees, and history checks.",
+                "detail": f"{horizon_label} model leans NO, but there is no trusted executable BUY signal after prices, fees, and history checks.",
                 "className": "wait",
             }
         return {"action": "Wait", "detail": "Mixed or weak signals; wait for a cleaner edge.", "className": "wait"}

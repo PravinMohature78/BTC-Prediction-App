@@ -1,0 +1,108 @@
+groups:
+  - name: btc_model_accuracy
+    interval: 1m
+    rules:
+      - alert: HitRate15mLow
+        expr: btc_model_hit_rate{horizon="15m",window="24h"} < 0.65
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 15-minute first-call hit rate is below 65 percent
+          description: Current 15-minute hit rate is {{ $value | humanizePercentage }}. Review /api/performance before trusting BUY calls.
+
+      - alert: HitRate60mDropped
+        expr: btc_model_hit_rate{horizon="60m",window="7d"} < 0.80
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 60-minute first-call hit rate dropped below 80 percent over 7 days
+          description: Current 60-minute 7-day hit rate is {{ $value | humanizePercentage }}.
+
+      - alert: Brier60mHigh
+        expr: btc_model_brier_score{horizon="60m",window="24h"} > 0.18
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: 60-minute Brier score is above 0.18
+          description: Current 60-minute Brier score is {{ $value }}. Calibration may be degrading.
+
+  - name: btc_data_quality
+    interval: 1m
+    rules:
+      - alert: BTCTicksStale
+        expr: btc_tick_age_seconds > 30
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: BTC spot ticks are stale
+          description: Last stored BTC spot tick was {{ $value }} seconds ago.
+
+      - alert: PredictionStale
+        expr: btc_prediction_age_seconds > 120
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: Predictions are stale
+          description: Last stored prediction update was {{ $value }} seconds ago.
+
+      - alert: VolRegimeUnknownHigh
+        expr: btc_vol_regime_unknown_rate > 0.70
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Volatility regime is mostly unknown
+          description: Unknown volatility regime share is {{ $value | humanizePercentage }}.
+
+      - alert: BackfillFeaturesEmpty
+        expr: btc_historical_backfill_features_rows == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: Historical feature backfill is empty
+          description: The model is missing stored historical feature rows for calibration.
+
+      - alert: MetricsCollectorFailed
+        expr: btc_metrics_collect_success == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Metrics collector failed
+          description: The app returned a failed metrics collection status.
+
+      - alert: DatabaseLarge
+        expr: btc_db_size_bytes > 5e9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: SQLite database is larger than 5 GB
+          description: Database size is {{ $value | humanize1024 }}B.
+
+  - name: btc_trade_gate
+    interval: 1m
+    rules:
+      - alert: ShadowTradeLosing
+        expr: btc_shadow_trade_pnl_dollars{window="7d"} < -10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Trusted BUY paper trades are losing this week
+          description: Trusted BUY paper P&L over 7 days is ${{ $value }}.
+
+      - alert: ShadowHitRateLow
+        expr: btc_shadow_trade_hit_rate{window="30d"} < 0.58
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: Trusted BUY hit rate is below 58 percent over 30 days
+          description: Trusted BUY hit rate is {{ $value | humanizePercentage }}.

@@ -525,6 +525,9 @@ function render(payload) {
 function renderSpot(payload) {
   latestSpot = payload.btcPrice || latestSpot;
   updateSpotDisplay(payload.btcPrice, payload.generatedAt);
+  const recs = payload.recommendationsByHorizon || {};
+  renderRecommendation(recs["15"] || payload.recommendation, 15);
+  renderRecommendation(recs["60"] || payload.recommendation, 60);
   if (payload.liveForecasts?.length) renderLiveForecastUpdates(payload.liveForecasts);
   if (latestPayload) latestPayload = { ...latestPayload, btcPrice: payload.btcPrice };
   if (latestPayload) renderReadout(latestPayload, payload.generatedAt, payload.cache);
@@ -576,11 +579,12 @@ function renderReadout(payload, liveGeneratedAt, liveCache = payload.cache) {
   const background = payload.background || {};
   const lastOutcome = background.lastOutcomeSyncAt ? fmtTime.format(new Date(background.lastOutcomeSyncAt * 1000)) : "--";
   els.readout.innerHTML = [
+    `Decision horizon: ${payload.decisionHorizonMinutes || 15}m earning target; 60m remains visible context.`,
     `Kalshi contracts scanned: ${(inputs.kalshiContractsScanned || 0).toLocaleString()}.`,
     `Historical Kalshi outcomes cached: ${(pastData.storedSamples || pastData.totalSamples || inputs.resolvedBtcOutcomeSamples || 0).toLocaleString()}.`,
     `Local BTC ticks used for price action: ${(priceAction.samples || inputs.priceActionSamples || 0).toLocaleString()}.`,
     `15m price-action move: ${formatSignedMaybePct(h15Action.expectedReturn)} with event sigma ${formatMaybePct(h15Action.sigma)}.`,
-    `60m price-action move: ${formatSignedMaybePct(h60Action.expectedReturn)} with event sigma ${formatMaybePct(h60Action.sigma)}.`,
+    `60m reference move: ${formatSignedMaybePct(h60Action.expectedReturn)} with event sigma ${formatMaybePct(h60Action.sigma)}.`,
     `Binance 1m indicators: ${btcIndicators.available ? `${btcIndicators.samples || 0} candles, RSI ${formatMaybeNumber(btcIndicators.rsi14)}, MACD hist ${formatMaybeNumber(btcIndicators.macdHist)}, 1m ${formatSignedMaybePct(btcIndicators.return1m)}, 5m ${formatSignedMaybePct(btcIndicators.return5m)}` : btcIndicators.reason || "not available"}.`,
     `Resolved BTC outcomes used for prior: ${(pastData.totalSamples || inputs.resolvedBtcOutcomeSamples || 0).toLocaleString()}.`,
     `Avg daily volume: ${fmtUsd.format(inputs.avgDailyVolume || 0)}.`,
@@ -673,6 +677,8 @@ function renderForecast(forecast) {
   const closeText = forecast.projectedClosePrice ? ` Projected close ${fmtUsd.format(forecast.projectedClosePrice)}${forecast.projectedCloseLow && forecast.projectedCloseHigh ? `, range ${fmtUsd.format(forecast.projectedCloseLow)}-${fmtUsd.format(forecast.projectedCloseHigh)}` : ""}.` : "";
   const changeText = forecast.predictionChange?.summary ? ` Prediction change: ${forecast.predictionChange.summary}` : "";
   const pricing = forecast.contractPricing || {};
+  const historicalFeatureModel = forecast.historicalFeatureModel || outcome.historicalFeatureModel || pricing.historicalFeatureModel || {};
+  const historicalFeatureMlText = historicalFeatureText(historicalFeatureModel);
   const ci = forecast.confidenceInterval || pricing.confidenceInterval || forecast.professionalPrediction?.confidenceInterval || {};
   const forecastMicro = forecast.microstructure || pricing.microstructure || {};
   const forecastTradeFlow = forecastMicro.tradeFlow || {};
@@ -713,7 +719,7 @@ function renderForecast(forecast) {
   const professionalText = professional.posteriorProbability == null
     ? ""
     : ` Professional AI: posterior YES ${formatMaybePct(professional.posteriorProbability)}, calibrated ${formatMaybePct(professional.calibratedPrediction)}, confidence ${professionalConfidence.label || "--"} ${professionalConfidence.score == null ? "--" : `${professionalConfidence.score}/100`}, action ${professionalAction.action || "--"}.`;
-  box.stats.textContent = `${selectedContract.ruleSummary || contract.ruleSummary || "YES/NO is based on the displayed Kalshi rule."} Model ending probability: YES ${fmtPct.format(outcome.yesProbability)} / NO ${fmtPct.format(outcome.noProbability)}.${closeText} Final call: ${finalCall}${planText}${ladderText}${policyText ? ` ${policyText}` : ""} Current BTC ${current ? fmtUsd.format(current) : "n/a"}. Event target ${forecast.targetPrice ? fmtUsd.format(forecast.targetPrice) : "n/a"} (${fmtMove.format(forecast.expectedMove * 100)}%).${volatilityText}${professionalText}${ciText}${featureText}${microText}${sessionText}${backfillText}${anomalyText}${actionText}${blendText}${changeText}${lockText}${drift}${raw}${pastText}${learning}`;
+  box.stats.textContent = `${selectedContract.ruleSummary || contract.ruleSummary || "YES/NO is based on the displayed Kalshi rule."} Model ending probability: YES ${fmtPct.format(outcome.yesProbability)} / NO ${fmtPct.format(outcome.noProbability)}.${closeText} Final call: ${finalCall}${planText}${ladderText}${policyText ? ` ${policyText}` : ""} Current BTC ${current ? fmtUsd.format(current) : "n/a"}. Event target ${forecast.targetPrice ? fmtUsd.format(forecast.targetPrice) : "n/a"} (${fmtMove.format(forecast.expectedMove * 100)}%).${volatilityText}${professionalText}${ciText}${featureText}${historicalFeatureMlText}${microText}${sessionText}${backfillText}${anomalyText}${actionText}${blendText}${changeText}${lockText}${drift}${raw}${pastText}${learning}`;
   if (forecast.horizonMinutes === 60) renderStrikeLadder(forecast);
 }
 
@@ -728,6 +734,7 @@ function renderModelOutput(forecast) {
   const contract = forecast.selectedContract || forecast.contract || {};
   const bet = forecast.betSignal || {};
   const policyText = tradePolicyText(bet.tradePolicy);
+  const historicalFeatureMlText = historicalFeatureText(forecast.historicalFeatureModel || outcome.historicalFeatureModel || {});
   const projection = forecast.projectedClose || {};
   const closePrice = forecast.projectedClosePrice || projection.price;
   const low = forecast.projectedCloseLow || projection.low;
@@ -766,7 +773,7 @@ function renderModelOutput(forecast) {
     target.change.textContent = `${forecast.predictionChange?.summary || "No change from first locked call."}${stabilityText}`;
   }
   target.close.textContent = closeText;
-  target.plan.textContent = [(bet.tradePlan || {}).summary || bet.reason || "--", policyText].filter(Boolean).join(" ");
+  target.plan.textContent = [(bet.tradePlan || {}).summary || bet.reason || "--", historicalFeatureMlText, policyText].filter(Boolean).join(" ");
 }
 
 function renderStrikeLadder(forecast) {
@@ -1126,7 +1133,8 @@ function renderRecommendation(rec, horizon) {
   const target = els.recommendations[horizon];
   if (!target?.root) return;
   if (!rec) return;
-  target.root.className = `recommendation ${rec.className || "wait"}`;
+  const role = Number(horizon) === 15 ? "primary" : "secondary";
+  target.root.className = `recommendation ${role} ${rec.className || "wait"}`;
   target.action.textContent = rec.action || "--";
   target.detail.textContent = rec.detail || "";
 }
@@ -1262,9 +1270,48 @@ function tradePolicyText(policy = {}) {
     ].filter(Boolean);
     if (trustParts.length) parts.push(trustParts.join(" · "));
   }
+  const evGate = policy.evGate || {};
+  if (evGate && Object.keys(evGate).length) {
+    const samples = Number(evGate.samples || 0);
+    const minSamples = Number(evGate.minSamples || 0);
+    const scope = String(evGate.selectedScope || "price history").replaceAll("_", " ");
+    const bucket = evGate.askBucket ? `${evGate.askBucket} ask` : "";
+    const sampleText = minSamples ? `${samples.toLocaleString()}/${minSamples.toLocaleString()} samples` : `${samples.toLocaleString()} samples`;
+    if (typeof evGate.avgPnl === "number") {
+      const hitText = typeof evGate.hitRate === "number" ? `, ${formatMaybePct(evGate.hitRate)} win` : "";
+      parts.push(`same-price net ${formatSignedDollars(evGate.avgPnl)} per contract (${scope}${bucket ? `, ${bucket}` : ""}, ${sampleText}${hitText})`);
+    } else {
+      parts.push(`same-price P&L collecting (${scope}${bucket ? `, ${bucket}` : ""}, ${sampleText})`);
+    }
+  }
+  const featureEv = policy.historicalFeatureEV || {};
+  if (featureEv && Object.keys(featureEv).length) {
+    const samples = Number(featureEv.samples || 0);
+    const edge = featureEv.edge;
+    if (featureEv.available && typeof edge === "number") {
+      parts.push(`historical ML edge ${formatSignedDollars(edge)} per contract for BUY ${featureEv.side || "--"} (${samples.toLocaleString()} samples)`);
+    } else if (featureEv.reason) {
+      parts.push(`historical ML ${featureEv.reason}`);
+    }
+  }
   const blockers = Array.isArray(policy.blockers) ? policy.blockers.filter(Boolean) : [];
   if (blockers.length) parts.push(`blocked: ${blockers.slice(0, 2).join("; ")}`);
   return parts.length ? `Trade gate: ${parts.join("; ")}.` : "";
+}
+
+function historicalFeatureText(model = {}) {
+  if (!model || typeof model !== "object" || !Object.keys(model).length) return "";
+  if (!model.available) {
+    return model.reason ? ` Historical ML: ${model.reason}.` : "";
+  }
+  const validation = model.validation || {};
+  const parts = [
+    `YES ${formatMaybePct(model.yesProbability)}`,
+    Number(model.samples || 0) ? `${Number(model.samples || 0).toLocaleString()} old-event feature rows` : "",
+    typeof validation.hitRate === "number" ? `${formatMaybePct(validation.hitRate)} validation hit` : "",
+    typeof validation.brierScore === "number" ? `Brier ${validation.brierScore}` : "",
+  ].filter(Boolean);
+  return parts.length ? ` Historical ML: ${parts.join(" · ")}.` : "";
 }
 
 function eventCallText(outcome = {}) {

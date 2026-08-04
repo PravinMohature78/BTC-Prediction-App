@@ -16,6 +16,7 @@ class TenDayStore:
         self.retention_days = max(1, int(retention_days or 10))
         self._lock = threading.Lock()
         self._last_prune_ts = 0
+        self._historical_model_cache: dict[int, dict[str, Any]] = {}
         self._init_schema()
 
     def record_spot(self, btc_price: dict[str, Any], generated_at: int | None = None) -> None:
@@ -521,6 +522,232 @@ class TenDayStore:
             tuple(params),
         ).fetchall()
 
+    def historical_feature_prediction(
+        self,
+        horizon_minutes: int,
+        features: dict[str, Any],
+        *,
+        max_rows: int = 8000,
+    ) -> dict[str, Any]:
+        horizon = int(horizon_minutes or 0)
+        if horizon <= 0:
+            return {"available": False, "source": "historical_feature_model", "reason": "missing horizon"}
+        model = self._historical_feature_model(horizon, max_rows=max_rows)
+        if not model.get("available"):
+            return model
+        x = self._historical_feature_vector(features)
+        raw = self._sigmoid(sum(float(w) * value for w, value in zip(model["weights"], x)))
+        validation = model.get("validation") or {}
+        hit_rate = self._float(validation.get("hitRate"))
+        brier = self._float(validation.get("brierScore"))
+        if hit_rate is None:
+            strength = 0.25
+        elif hit_rate >= 0.62:
+            strength = 0.90
+        elif hit_rate >= 0.58:
+            strength = 0.74
+        elif hit_rate >= 0.54:
+            strength = 0.55
+        elif hit_rate >= 0.51:
+            strength = 0.35
+        else:
+            strength = 0.18
+        if brier is not None and brier > 0.24:
+            strength *= 0.65
+        yes = self._clamp(0.5 + (raw - 0.5) * strength, 0.01, 0.99)
+        return {
+            "available": True,
+            "source": "historical_feature_model",
+            "yesProbability": yes,
+            "rawYesProbability": raw,
+            "shrinkageStrength": round(strength, 4),
+            "samples": model.get("samples"),
+            "trainedSamples": model.get("trainedSamples"),
+            "validation": validation,
+            "featureNames": model.get("featureNames"),
+            "updatedAt": model.get("updatedAt"),
+        }
+
+    def _historical_feature_model(self, horizon: int, *, max_rows: int) -> dict[str, Any]:
+        now = int(time.time())
+        cached = self._historical_model_cache.get(horizon)
+        if cached and now - int(cached.get("cachedAt") or 0) < 5 * 60:
+            return cached
+        rows = self._historical_feature_rows(horizon, max_rows=max_rows)
+        if len(rows) < 120:
+            model = {
+                "available": False,
+                "source": "historical_feature_model",
+                "reason": "not enough historical feature rows",
+                "samples": len(rows),
+                "cachedAt": now,
+            }
+            self._historical_model_cache[horizon] = model
+            return model
+        examples = [(self._historical_feature_vector(row), int(row["actual"])) for row in rows if self._int(row["actual"]) in (0, 1)]
+        if len(examples) < 120:
+            model = {
+                "available": False,
+                "source": "historical_feature_model",
+                "reason": "not enough resolved historical examples",
+                "samples": len(examples),
+                "cachedAt": now,
+            }
+            self._historical_model_cache[horizon] = model
+            return model
+        split = max(80, int(len(examples) * 0.80))
+        split = min(split, len(examples) - 30)
+        train_rows = examples[:split]
+        test_rows = examples[split:]
+        weights = self._train_logistic_model(train_rows)
+        validation = self._score_logistic_model(weights, test_rows)
+        model = {
+            "available": True,
+            "source": "historical_feature_model",
+            "horizonMinutes": horizon,
+            "samples": len(examples),
+            "trainedSamples": len(train_rows),
+            "validation": validation,
+            "weights": weights,
+            "featureNames": self._historical_feature_names(),
+            "updatedAt": now,
+            "cachedAt": now,
+        }
+        self._historical_model_cache[horizon] = model
+        return model
+
+    def _historical_feature_rows(self, horizon: int, *, max_rows: int) -> list[sqlite3.Row]:
+        limit = max(200, min(20000, int(max_rows or 8000)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    prediction_ts,
+                    actual,
+                    price_distance_pct,
+                    return_1m,
+                    return_5m,
+                    return_15m,
+                    return_60m,
+                    realized_vol_15m,
+                    realized_vol_60m,
+                    rsi14,
+                    macd_hist,
+                    bollinger_b,
+                    vwap_deviation_pct,
+                    volume_spike_multiplier
+                FROM historical_backfill_features
+                WHERE horizon_minutes = ?
+                  AND actual IN (0, 1)
+                  AND price_distance_pct IS NOT NULL
+                ORDER BY prediction_ts DESC
+                LIMIT ?
+                """,
+                (horizon, limit),
+            ).fetchall()
+        return list(reversed(rows))
+
+    def _train_logistic_model(self, examples: list[tuple[list[float], int]]) -> list[float]:
+        n_features = len(examples[0][0])
+        weights = [0.0 for _ in range(n_features)]
+        l2 = 0.002
+        base_lr = 0.035
+        epochs = 90
+        for epoch in range(epochs):
+            lr = base_lr / (1.0 + epoch / 45.0)
+            for x, actual in examples:
+                pred = self._sigmoid(sum(weight * value for weight, value in zip(weights, x)))
+                error = pred - float(actual)
+                for i, value in enumerate(x):
+                    penalty = 0.0 if i == 0 else l2 * weights[i]
+                    weights[i] -= lr * (error * value + penalty)
+        return [round(weight, 8) for weight in weights]
+
+    def _score_logistic_model(self, weights: list[float], examples: list[tuple[list[float], int]]) -> dict[str, Any]:
+        if not examples:
+            return {"samples": 0, "hitRate": None, "brierScore": None}
+        preds = [self._sigmoid(sum(weight * value for weight, value in zip(weights, x))) for x, _ in examples]
+        correct = sum(1 for pred, (_, actual) in zip(preds, examples) if (pred >= 0.5) == (actual == 1))
+        brier = sum((pred - float(actual)) ** 2 for pred, (_, actual) in zip(preds, examples)) / len(examples)
+        yes_rate = sum(actual for _, actual in examples) / len(examples)
+        return {
+            "samples": len(examples),
+            "correct": correct,
+            "hitRate": correct / len(examples),
+            "brierScore": round(brier, 4),
+            "yesRate": yes_rate,
+        }
+
+    @staticmethod
+    def _historical_feature_names() -> list[str]:
+        return [
+            "intercept",
+            "price_distance_pct",
+            "return_1m",
+            "return_5m",
+            "return_15m",
+            "return_60m",
+            "realized_vol_15m",
+            "realized_vol_60m",
+            "rsi14",
+            "macd_hist",
+            "bollinger_b",
+            "vwap_deviation_pct",
+            "volume_spike_multiplier",
+            "session_sin",
+            "session_cos",
+        ]
+
+    def _historical_feature_vector(self, row: dict[str, Any] | sqlite3.Row) -> list[float]:
+        prediction_ts = self._int(self._get_value(row, "prediction_ts", "predictionTs")) or int(time.time())
+        hour = datetime.utcfromtimestamp(prediction_ts).hour + datetime.utcfromtimestamp(prediction_ts).minute / 60.0
+        angle = (hour / 24.0) * 2.0 * math.pi
+        return [
+            1.0,
+            self._norm(self._get_float(row, "price_distance_pct", "priceDistancePct"), 0.50),
+            self._norm(self._get_float(row, "return_1m", "return1m"), 0.0020),
+            self._norm(self._get_float(row, "return_5m", "return5m"), 0.0060),
+            self._norm(self._get_float(row, "return_15m", "return15m"), 0.0120),
+            self._norm(self._get_float(row, "return_60m", "return60m"), 0.0250),
+            self._norm(self._get_float(row, "realized_vol_15m", "realizedVol15m"), 0.0040),
+            self._norm(self._get_float(row, "realized_vol_60m", "realizedVol60m"), 0.0100),
+            self._norm((self._get_float(row, "rsi14") or 50.0) - 50.0, 25.0),
+            self._norm(self._get_float(row, "macd_hist", "macdHist"), 120.0),
+            self._norm((self._get_float(row, "bollinger_b", "bollingerB") or 0.5) - 0.5, 0.5),
+            self._norm(self._get_float(row, "vwap_deviation_pct", "vwapDeviationPct"), 0.25),
+            self._norm((self._get_float(row, "volume_spike_multiplier", "volumeSpikeMultiplier") or 1.0) - 1.0, 1.5),
+            math.sin(angle),
+            math.cos(angle),
+        ]
+
+    @staticmethod
+    def _norm(value: float | None, scale: float) -> float:
+        if value is None:
+            return 0.0
+        if not math.isfinite(float(value)) or scale <= 0:
+            return 0.0
+        return max(-4.0, min(4.0, float(value) / scale))
+
+    def _get_float(self, row: dict[str, Any] | sqlite3.Row, *keys: str) -> float | None:
+        for key in keys:
+            value = self._get_value(row, key)
+            parsed = self._float(value)
+            if parsed is not None:
+                return parsed
+        return None
+
+    @staticmethod
+    def _get_value(row: dict[str, Any] | sqlite3.Row, *keys: str) -> Any:
+        for key in keys:
+            try:
+                if isinstance(row, sqlite3.Row):
+                    return row[key]
+                if key in row:
+                    return row.get(key)
+            except (KeyError, IndexError):
+                continue
+        return None
+
     def record_prediction_payload(self, payload: dict[str, Any]) -> None:
         generated_at = int(payload.get("generatedAt") or time.time())
         market = payload.get("market") or {}
@@ -567,6 +794,7 @@ class TenDayStore:
                 log_row["updatedAt"] = log_row.get("generatedAt")
                 log_row.pop("lastUpdatedAt", None)
                 self._insert_log_row(conn, log_row)
+            self._backfill_forecast_outcomes(conn)
             self._maybe_prune(conn)
             self._rebuild_session_hour_rates(conn)
 
@@ -664,12 +892,40 @@ class TenDayStore:
                         int(time.time()),
                     ),
                 )
+            forecast_rows_resolved = self._backfill_forecast_outcomes(conn)
             self._maybe_prune(conn)
             self._rebuild_session_hour_rates(conn)
             resolved_count = conn.execute("SELECT COUNT(*) AS count FROM resolved_outcomes").fetchone()
         return {
             "historicalRows": len(rows),
             "resolvedRows": int(resolved_count["count"] or 0),
+            "forecastRowsResolved": forecast_rows_resolved,
+            "updatedAt": int(time.time()),
+        }
+
+    def backfill_forecast_outcomes(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            forecast_rows_resolved = self._backfill_forecast_outcomes(conn)
+            self._rebuild_session_hour_rates(conn)
+            resolved_count = conn.execute("SELECT COUNT(*) AS count FROM resolved_outcomes").fetchone()
+            unresolved_count = conn.execute(
+                """
+                SELECT COUNT(*) AS count
+                FROM forecast_predictions fp
+                WHERE fp.yes_probability IS NOT NULL
+                  AND (fp.actual IS NULL OR fp.actual NOT IN (0, 1))
+                  AND EXISTS (
+                      SELECT 1
+                      FROM resolved_outcomes ro
+                      WHERE ro.ticker = fp.ticker
+                        AND ro.actual IN (0, 1)
+                  )
+                """
+            ).fetchone()
+        return {
+            "forecastRowsResolved": forecast_rows_resolved,
+            "resolvedRows": int(resolved_count["count"] or 0),
+            "remainingResolvableForecastRows": int(unresolved_count["count"] or 0),
             "updatedAt": int(time.time()),
         }
 
@@ -951,6 +1207,106 @@ class TenDayStore:
                 """,
                 (hour, yes, total, rate, now),
             )
+
+    def _backfill_forecast_outcomes(self, conn: sqlite3.Connection) -> int:
+        before = conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM forecast_predictions fp
+            WHERE fp.yes_probability IS NOT NULL
+              AND (fp.actual IS NULL OR fp.actual NOT IN (0, 1))
+              AND EXISTS (
+                  SELECT 1
+                  FROM resolved_outcomes ro
+                  WHERE ro.ticker = fp.ticker
+                    AND ro.actual IN (0, 1)
+              )
+            """
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE forecast_predictions
+            SET
+                actual = (
+                    SELECT ro.actual
+                    FROM resolved_outcomes ro
+                    WHERE ro.ticker = forecast_predictions.ticker
+                      AND ro.actual IN (0, 1)
+                    LIMIT 1
+                ),
+                actual_label = COALESCE(
+                    NULLIF((
+                        SELECT ro.actual_label
+                        FROM resolved_outcomes ro
+                        WHERE ro.ticker = forecast_predictions.ticker
+                          AND ro.actual IN (0, 1)
+                        LIMIT 1
+                    ), ''),
+                    CASE (
+                        SELECT ro.actual
+                        FROM resolved_outcomes ro
+                        WHERE ro.ticker = forecast_predictions.ticker
+                          AND ro.actual IN (0, 1)
+                        LIMIT 1
+                    ) WHEN 1 THEN 'YES' ELSE 'NO' END
+                ),
+                resolved_at = COALESCE(
+                    resolved_at,
+                    (
+                        SELECT ro.resolved_at
+                        FROM resolved_outcomes ro
+                        WHERE ro.ticker = forecast_predictions.ticker
+                          AND ro.actual IN (0, 1)
+                        LIMIT 1
+                    )
+                ),
+                kalshi_status = COALESCE(
+                    NULLIF(kalshi_status, ''),
+                    (
+                        SELECT ro.kalshi_status
+                        FROM resolved_outcomes ro
+                        WHERE ro.ticker = forecast_predictions.ticker
+                          AND ro.actual IN (0, 1)
+                        LIMIT 1
+                    ),
+                    kalshi_status
+                ),
+                kalshi_result = COALESCE(
+                    NULLIF(kalshi_result, ''),
+                    (
+                        SELECT ro.kalshi_result
+                        FROM resolved_outcomes ro
+                        WHERE ro.ticker = forecast_predictions.ticker
+                          AND ro.actual IN (0, 1)
+                        LIMIT 1
+                    ),
+                    kalshi_result
+                )
+            WHERE yes_probability IS NOT NULL
+              AND (actual IS NULL OR actual NOT IN (0, 1))
+              AND EXISTS (
+                  SELECT 1
+                  FROM resolved_outcomes ro
+                  WHERE ro.ticker = forecast_predictions.ticker
+                    AND ro.actual IN (0, 1)
+              )
+            """
+        )
+        after = conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM forecast_predictions fp
+            WHERE fp.yes_probability IS NOT NULL
+              AND (fp.actual IS NULL OR fp.actual NOT IN (0, 1))
+              AND EXISTS (
+                  SELECT 1
+                  FROM resolved_outcomes ro
+                  WHERE ro.ticker = fp.ticker
+                    AND ro.actual IN (0, 1)
+              )
+            """
+        ).fetchone()
+        return max(0, int(before["count"] or 0) - int(after["count"] or 0))
 
     def _forecast_prediction_row(self, row: sqlite3.Row) -> dict[str, Any]:
         payload = self._loads(row["payload_json"])
@@ -1418,6 +1774,15 @@ class TenDayStore:
             "score": score,
             "upProbability": max(0.05, min(0.95, up_probability)),
         }
+
+    @staticmethod
+    def _sigmoid(value: float) -> float:
+        bounded = max(-50.0, min(50.0, float(value or 0.0)))
+        return 1.0 / (1.0 + math.exp(-bounded))
+
+    @staticmethod
+    def _clamp(value: float, low: float, high: float) -> float:
+        return max(low, min(high, float(value)))
 
     @staticmethod
     def _json(payload: Any) -> str:

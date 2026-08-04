@@ -195,6 +195,16 @@ h2 {
   padding: 14px;
 }
 
+.model-output-card.primary {
+  border-color: rgba(47, 211, 139, 0.35);
+}
+
+.model-output-card.secondary,
+.forecast-card.secondary,
+.recommendation.secondary {
+  opacity: 0.72;
+}
+
 .model-output-title {
   display: flex;
   justify-content: space-between;
@@ -280,6 +290,10 @@ h2 {
   background: rgba(21, 26, 32, 0.94);
 }
 
+.recommendation.primary {
+  border-color: rgba(47, 211, 139, 0.35);
+}
+
 .recommendation strong {
   display: block;
   overflow-wrap: anywhere;
@@ -317,6 +331,10 @@ h2 {
 .panel,
 .performance-panel {
   padding: 18px;
+}
+
+.forecast-card.primary {
+  border-color: rgba(47, 211, 139, 0.35);
 }
 
 .card-head,

@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from backend.kalshi_predictor.external_signals import fetch_trade_flow_imbalance
@@ -87,6 +88,128 @@ class SignalFeatureTests(unittest.TestCase):
         self.assertEqual(missing, 0.0)
         self.assertLess(weak, strong)
         self.assertGreaterEqual(strong, 0.25)
+
+    def test_historical_feature_weight_scales_with_validation_quality(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        unavailable = service._historical_feature_weight({}, 15, 0.01)
+        weak = service._historical_feature_weight(
+            {"available": True, "samples": 140, "validation": {"samples": 30, "hitRate": 0.50, "brierScore": 0.27}},
+            15,
+            0.01,
+        )
+        strong = service._historical_feature_weight(
+            {"available": True, "samples": 3500, "validation": {"samples": 700, "hitRate": 0.64, "brierScore": 0.18}},
+            15,
+            0.01,
+        )
+        self.assertEqual(unavailable, 0.0)
+        self.assertLess(weak, strong)
+        self.assertGreaterEqual(strong, 0.32)
+
+    def test_trade_ev_gate_blocks_negative_same_price_history(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service._trade_performance_rows = lambda: [
+            self.trade_row(i, actual=0, side="YES", ask=0.08, horizon=60, minutes_to_close=12)
+            for i in range(20)
+        ]
+        policy = service._trade_quality_policy(
+            self.forecast_for_policy(),
+            {"side": "YES", "ask": 0.08, "edge": 0.60, "probability": 0.70},
+            "YES",
+            0.02,
+        )
+
+        self.assertFalse(policy["allowed"])
+        self.assertLess(policy["evGate"]["avgPnl"], 0)
+        self.assertTrue(any("negative net P&L" in blocker for blocker in policy["blockers"]))
+
+    def test_trade_ev_gate_allows_profitable_same_price_history(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service._trade_performance_rows = lambda: [
+            self.trade_row(i, actual=1, side="YES", ask=0.08, horizon=60, minutes_to_close=12)
+            for i in range(20)
+        ]
+        policy = service._trade_quality_policy(
+            self.forecast_for_policy(),
+            {"side": "YES", "ask": 0.08, "edge": 0.60, "probability": 0.70},
+            "YES",
+            0.02,
+        )
+
+        self.assertTrue(policy["allowed"])
+        self.assertGreater(policy["evGate"]["avgPnl"], 0.02)
+        self.assertEqual(policy["evGate"]["selectedScope"], "exact_price_time_vol")
+
+    def test_historical_feature_ev_gate_blocks_bad_fee_adjusted_buy(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service._trade_performance_rows = lambda: [
+            self.trade_row(i, actual=1, side="YES", ask=0.60, horizon=15, minutes_to_close=8)
+            for i in range(24)
+        ]
+        policy = service._trade_quality_policy(
+            {
+                **self.forecast_for_policy(horizon=15),
+                "historicalFeatureModel": {
+                    "available": True,
+                    "yesProbability": 0.55,
+                    "samples": 1200,
+                    "trainedSamples": 960,
+                    "validation": {"samples": 240, "hitRate": 0.59, "brierScore": 0.20},
+                },
+            },
+            {"side": "YES", "ask": 0.60, "edge": 0.45, "probability": 0.72},
+            "YES",
+            0.02,
+        )
+
+        self.assertFalse(policy["allowed"])
+        self.assertLess(policy["historicalFeatureEV"]["edge"], 0)
+        self.assertTrue(any("historical feature model" in blocker for blocker in policy["blockers"]))
+
+    def test_decision_forecasts_prefers_15_minute_single_target(self) -> None:
+        forecasts = [
+            {"horizonMinutes": 60, "yesProbability": 0.91},
+            {"horizonMinutes": 15, "yesProbability": 0.44},
+        ]
+
+        selected = PredictorService._decision_forecasts(forecasts)
+
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["horizonMinutes"], 15)
+
+    @staticmethod
+    def forecast_for_policy(horizon: int = 60) -> dict[str, object]:
+        return {
+            "horizonMinutes": horizon,
+            "contractPricing": {"minutesToClose": 12, "volatilityRegime": "quiet"},
+            "historicalBackfillPrior": {"available": True, "samples": 100},
+            "anomalyGuard": {"detected": False},
+        }
+
+    @staticmethod
+    def trade_row(
+        index: int,
+        *,
+        actual: int,
+        side: str,
+        ask: float,
+        horizon: int,
+        minutes_to_close: int,
+    ) -> dict[str, object]:
+        generated_at = 1_785_000_000 + index * 60
+        close_time = datetime.fromtimestamp(generated_at + minutes_to_close * 60, timezone.utc).isoformat()
+        return {
+            "horizonMinutes": horizon,
+            "generatedAt": generated_at,
+            "closeTime": close_time,
+            "yesProbability": 0.72 if side == "YES" else 0.28,
+            "actual": actual,
+            "betAction": "BET",
+            "betSide": side,
+            "betAsk": ask,
+            "betEdge": 0.20,
+            "volatilityRegime": "quiet",
+        }
 
 
 if __name__ == "__main__":
