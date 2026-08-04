@@ -5,13 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kalshi BTC Event Predictor</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css" />
-    <link rel="stylesheet" href="./styles.css?v=20260713-04" />
+    <link rel="stylesheet" href="./styles.css?v=20260731-dual-focus" />
   </head>
   <body data-page="prediction">
     <main class="shell">
       <section class="topbar">
         <div>
-          <p class="eyebrow">Kalshi live crypto charts model</p>
+          <p class="eyebrow">Kalshi 15m earning model with 60m context</p>
           <h1>BTC event prediction</h1>
         </div>
         <div class="top-actions">
@@ -44,17 +44,17 @@
       </section>
 
       <section class="recommendation-grid">
-        <article class="recommendation" id="recommendation15">
+        <article class="recommendation primary" id="recommendation15">
           <div>
-            <span>15 minute trade recommendation</span>
+            <span>Primary 15 minute trade recommendation</span>
             <strong id="recommendationAction15">--</strong>
-            <p id="recommendationDetail15">Waiting for 15m signal...</p>
+            <p id="recommendationDetail15">Waiting for the active 15m single-target signal...</p>
           </div>
           <i class="ti ti-clock"></i>
         </article>
-        <article class="recommendation" id="recommendation60">
+        <article class="recommendation secondary" id="recommendation60">
           <div>
-            <span>60 minute trade recommendation</span>
+            <span>60 minute context recommendation</span>
             <strong id="recommendationAction60">--</strong>
             <p id="recommendationDetail60">Waiting for 60m signal...</p>
           </div>
@@ -66,12 +66,12 @@
         <div class="panel-head">
           <div>
             <span>Prediction model output</span>
-            <h2>First call vs live diagnostic</h2>
+            <h2>15m earning call and 60m context</h2>
           </div>
-          <small>Trade decision uses the first locked call; live diagnostics are not buy signals</small>
+          <small>Main money decision uses 15m; 60m stays visible for trend/context</small>
         </div>
         <div class="model-output-grid">
-          <article class="model-output-card">
+          <article class="model-output-card primary">
             <div class="model-output-title">
               <span>15 minute first event call</span>
               <strong id="modelOutput15Call">--</strong>
@@ -103,9 +103,9 @@
               </div>
             </dl>
           </article>
-          <article class="model-output-card">
+          <article class="model-output-card secondary">
             <div class="model-output-title">
-              <span>60 minute first event call</span>
+              <span>60 minute context call</span>
               <strong id="modelOutput60Call">--</strong>
             </div>
             <dl>
@@ -139,11 +139,11 @@
       </section>
 
       <section class="forecast-grid">
-        <article class="forecast-card" id="card15">
+        <article class="forecast-card primary" id="card15">
           <div class="card-head">
             <div>
-              <span>15 minute event dashboard</span>
-              <h2>Single target YES/NO event</h2>
+              <span>Active 15 minute event</span>
+              <h2>Single target YES/NO decision</h2>
             </div>
             <b id="direction15">--</b>
           </div>
@@ -183,11 +183,11 @@
           <p id="stats15">Waiting for model...</p>
         </article>
 
-        <article class="forecast-card" id="card60">
+        <article class="forecast-card secondary" id="card60">
           <div class="card-head">
             <div>
-              <span>60 minute event dashboard</span>
-              <h2>Strike ladder YES/NO scanner</h2>
+              <span>60 minute context dashboard</span>
+              <h2>Strike ladder context</h2>
             </div>
             <b id="direction60">--</b>
           </div>
@@ -277,6 +277,6 @@
         </aside>
       </section>
     </main>
-    <script src="./app.js?v=20260713-04"></script>
+    <script src="./app.js?v=20260731-dual-focus"></script>
   </body>
 </html>
