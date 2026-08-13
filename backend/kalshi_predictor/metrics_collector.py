@@ -31,10 +31,16 @@ CORE_TABLES = (
     "prediction_snapshots",
     "forecast_predictions",
     "contract_quotes",
+    "paper_trades",
     "resolved_outcomes",
     "historical_kalshi_markets",
     "historical_backfill_features",
     "session_hour_rates",
+)
+
+PAPER_LEDGER_SCOPE = (
+    "(source = 'primary_model_signal' OR source = 'primary_counterfactual' "
+    "OR (source = 'ladder_model_signal' AND decision = 'BET'))"
 )
 
 
@@ -146,6 +152,8 @@ def _collect_database_metrics(writer: MetricWriter, db_path: Path, fee: float, n
             _collect_volatility_metrics(writer, conn, str(db_path))
             _collect_prediction_freshness(writer, conn, now)
             _collect_current_prediction_metrics(writer, conn)
+        if _table_exists(conn, "paper_trades"):
+            _collect_paper_ledger_metrics(writer, conn, now)
         if _table_exists(conn, "historical_backfill_features"):
             _collect_backfill_metrics(writer, conn, now, table_counts.get("historical_backfill_features"))
     finally:
@@ -330,6 +338,72 @@ def _collect_trade_metrics(writer: MetricWriter, rows: list[sqlite3.Row], fee: f
     writer.add("btc_income_contracts_to_target", _contracts_to_target(income_bucket["avg_pnl"], 50), {"window": "24h"}, help_text="Estimated one-contract trades needed to reach the 50 dollar target at current avg P&L")
 
 
+def _collect_paper_ledger_metrics(writer: MetricWriter, conn: sqlite3.Connection, now: int) -> None:
+    groups: tuple[tuple[str, str, tuple[Any, ...]], ...] = (
+        ("all", PAPER_LEDGER_SCOPE, ()),
+        ("model_buys", "source LIKE ? AND decision = ?", ("%model_signal", "BET")),
+        (
+            "model_signals",
+            "source = ? OR (source = ? AND decision = ?)",
+            ("primary_model_signal", "ladder_model_signal", "BET"),
+        ),
+        ("counterfactual_yes", "source = ? AND side = ?", ("primary_counterfactual", "YES")),
+        ("counterfactual_no", "source = ? AND side = ?", ("primary_counterfactual", "NO")),
+    )
+    horizons: tuple[tuple[str, int | None], ...] = (("all", None), ("15m", 15), ("60m", 60))
+    for window, seconds in WINDOWS_SECONDS:
+        for horizon_label, horizon in horizons:
+            for group, group_clause, group_params in groups:
+                clauses: list[str] = []
+                params: list[Any] = []
+                if seconds is not None:
+                    clauses.append("generated_at >= ?")
+                    params.append(now - seconds)
+                if horizon is not None:
+                    clauses.append("horizon_minutes = ?")
+                    params.append(horizon)
+                if group_clause:
+                    clauses.append(group_clause)
+                    params.extend(group_params)
+                bucket = _paper_ledger_bucket(conn, " AND ".join(clauses), tuple(params))
+                labels = {"group": group, "horizon": horizon_label, "window": window}
+                writer.add("btc_paper_ledger_count", bucket["total"], labels, help_text="Stored paper ledger rows")
+                writer.add("btc_paper_ledger_resolved_total", bucket["resolved"], labels, help_text="Resolved paper ledger rows")
+                writer.add("btc_paper_ledger_hit_rate", bucket["hit_rate"], labels, help_text="Resolved paper ledger win rate")
+                writer.add("btc_paper_ledger_pnl_dollars", bucket["pnl"], labels, help_text="Paper ledger P&L per one contract after buy fee")
+                writer.add("btc_paper_ledger_roi", bucket["roi"], labels, help_text="Paper ledger ROI on contract cost")
+
+
+def _paper_ledger_bucket(conn: sqlite3.Connection, where: str, params: tuple[Any, ...]) -> dict[str, float | int]:
+    clause = f"WHERE {where}" if where else ""
+    row = conn.execute(
+        f"""
+        SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN actual IN (0, 1) THEN 1 ELSE 0 END) AS resolved,
+            SUM(CASE WHEN actual IN (0, 1) AND won = 1 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN actual IN (0, 1) THEN COALESCE(pnl, 0) ELSE 0 END) AS pnl,
+            SUM(CASE WHEN actual IN (0, 1) THEN COALESCE(cost, 0) ELSE 0 END) AS cost
+        FROM paper_trades
+        {clause}
+        """,
+        params,
+    ).fetchone()
+    total = int(row["total"] or 0)
+    resolved = int(row["resolved"] or 0)
+    wins = int(row["wins"] or 0)
+    pnl = float(row["pnl"] or 0.0)
+    cost = float(row["cost"] or 0.0)
+    return {
+        "total": total,
+        "resolved": resolved,
+        "wins": wins,
+        "pnl": round(pnl, 4),
+        "hit_rate": (wins / resolved) if resolved else math.nan,
+        "roi": (pnl / cost) if cost > 0 else math.nan,
+    }
+
+
 def _collect_volatility_metrics(writer: MetricWriter, conn: sqlite3.Connection, db_key: str) -> None:
     counts = _cached_volatility_counts(conn, db_key)
     total = sum(counts.values())
@@ -485,7 +559,7 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 def _table_count(conn: sqlite3.Connection, table: str) -> int:
     safe_table = "".join(ch for ch in table if ch.isalnum() or ch == "_")
-    if safe_table not in {"forecast_predictions", "session_hour_rates"}:
+    if safe_table not in {"forecast_predictions", "paper_trades", "session_hour_rates"}:
         row = conn.execute(f"SELECT MAX(rowid) AS count FROM {safe_table}").fetchone()
         return int(row["count"] or 0)
     row = conn.execute(f"SELECT COUNT(*) AS count FROM {safe_table}").fetchone()

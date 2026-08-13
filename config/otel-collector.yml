@@ -1,0 +1,103 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  prometheus/app:
+    config:
+      scrape_configs:
+        - job_name: btc_kalshi_app_source
+          metrics_path: /metrics
+          scrape_interval: 10s
+          scrape_timeout: 8s
+          static_configs:
+            - targets:
+                - kalshi-btc-predictor:8080
+
+  filelog/app:
+    include:
+      - /app-logs/*.jsonl
+    start_at: end
+    include_file_path: true
+    include_file_name: true
+    operators:
+      - type: json_parser
+        timestamp:
+          parse_from: attributes["@timestamp"]
+          layout_type: gotime
+          layout: "2006-01-02T15:04:05.999Z"
+        severity:
+          parse_from: attributes["log.level"]
+      - type: move
+        from: attributes.message
+        to: body
+        if: attributes.message != nil
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 256
+    spike_limit_mib: 64
+
+  resource:
+    attributes:
+      - key: service.name
+        value: kalshi-btc-predictor
+        action: upsert
+      - key: project
+        value: btc-kalshi-prediction
+        action: upsert
+      - key: deployment.environment
+        value: local-docker
+        action: upsert
+
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  debug:
+    verbosity: basic
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  zpages:
+    endpoint: 0.0.0.0:55679
+
+service:
+  telemetry:
+    metrics:
+      address: 0.0.0.0:8888
+  extensions:
+    - health_check
+    - zpages
+  pipelines:
+    metrics:
+      receivers:
+        - prometheus/app
+        - otlp
+      processors:
+        - memory_limiter
+        - resource
+        - batch
+      exporters:
+        - prometheus
+    logs:
+      receivers:
+        - filelog/app
+        - otlp
+      processors:
+        - memory_limiter
+        - resource
+        - batch
+      exporters:
+        - debug

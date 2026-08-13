@@ -82,6 +82,19 @@ class MetricsCollectorTests(unittest.TestCase):
                     """,
                     (now - 60, now - 120, now - 60),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO paper_trades (
+                        id, ticker, event_ticker, horizon_minutes, generated_at,
+                        updated_at, source, decision, side, ask, fee, cost,
+                        actual, won, pnl, resolved_at
+                    ) VALUES (
+                        'paper-1', 'win', 'event-win', 15, ?, ?, 'primary_model_signal',
+                        'BET', 'YES', 0.40, 0.02, 0.42, 1, 1, 0.58, ?
+                    )
+                    """,
+                    (now - 100, now - 90, now - 80),
+                )
 
             body = collect_all(
                 str(db_path),
@@ -95,6 +108,9 @@ class MetricsCollectorTests(unittest.TestCase):
         self.assertIn('btc_trade_buy_hit_rate{horizon="60m",window="24h"} 0', body)
         self.assertIn('btc_shadow_trade_pnl_dollars{window="24h"} 0.26', body)
         self.assertIn('btc_income_paper_pnl_dollars{window="24h"} 0.26', body)
+        self.assertIn('btc_paper_ledger_count{group="model_buys",horizon="15m",window="24h"} 1', body)
+        self.assertIn('btc_paper_ledger_hit_rate{group="model_buys",horizon="15m",window="24h"} 1', body)
+        self.assertIn('btc_paper_ledger_pnl_dollars{group="model_buys",horizon="15m",window="24h"} 0.58', body)
         self.assertIn("btc_tick_age_seconds", body)
         self.assertIn("btc_historical_backfill_features_rows 1", body)
         self.assertIn("btc_background_collector_running 1", body)

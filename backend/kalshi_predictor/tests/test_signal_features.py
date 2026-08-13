@@ -59,15 +59,72 @@ class SignalFeatureTests(unittest.TestCase):
 
     def test_adaptive_blend_weights(self) -> None:
         service = PredictorService.__new__(PredictorService)
-        self.assertGreaterEqual(service.get_blend_weights("60m", 0.93, -0.1)["kalshi_mid"], 0.45)
+        sixty = service.get_blend_weights("60m", 0.93, -0.1)
+        self.assertEqual(sixty["strike_distance"], 0.30)
+        self.assertEqual(sixty["kalshi_mid"], 0.20)
+        self.assertEqual(sixty["price_action"], 0.22)
         self.assertGreaterEqual(service.get_blend_weights("15m", 0.55, 0.005)["kalshi_mid"], 0.30)
 
     def test_micro_gap_first_call_guard(self) -> None:
         service = PredictorService.__new__(PredictorService)
         self.assertEqual(
-            service.should_lock_first_call("15m", 0.006, "low", 120, 780),
+            service.should_lock_first_call("15m", 0.006, "low", 5, 895),
             (False, "micro_gap_skip"),
         )
+
+    def test_15m_guard_stabilizes_instead_of_missing_low_confidence_call(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        self.assertEqual(
+            service.should_lock_first_call("15m", 0.006, "low", 121, 779),
+            (True, "guard_stabilized"),
+        )
+
+    def test_15m_first_call_allows_short_pipeline_latency(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        self.assertEqual(
+            service.should_lock_first_call("15m", 0.20, "high", 162, 738),
+            (True, "normal"),
+        )
+        self.assertEqual(
+            service.should_lock_first_call("15m", 0.20, "high", 185, 715),
+            (True, "normal"),
+        )
+        self.assertEqual(
+            service.should_lock_first_call("15m", 0.20, "high", 300, 600),
+            (False, "missed_first_call_window"),
+        )
+
+    def test_late_15m_first_call_window_is_not_force_locked(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        self.assertEqual(
+            service.should_lock_first_call("15m", 0.20, "high", 780, 120),
+            (False, "missed_first_call_window"),
+        )
+        self.assertEqual(
+            service.should_lock_first_call("60m", 0.20, "high", 3000, 600),
+            (True, "forced_final_window"),
+        )
+
+    def test_cached_late_15m_lock_is_invalidated(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        close_time = datetime.fromtimestamp(1_786_000_900, timezone.utc).isoformat()
+        forecast = {
+            "horizonMinutes": 15,
+            "selectedContract": {"closeTime": close_time},
+        }
+        late_lock = {
+            "lockedAt": 1_786_000_000 + 600,
+            "closeTime": close_time,
+            "forecast": {"horizonMinutes": 15},
+        }
+        early_lock = {
+            "lockedAt": 1_786_000_000 + 60,
+            "closeTime": close_time,
+            "forecast": {"horizonMinutes": 15},
+        }
+
+        self.assertTrue(service._existing_lock_missed_first_call_window(late_lock, forecast))
+        self.assertFalse(service._existing_lock_missed_first_call_window(early_lock, forecast))
 
     def test_signal_agreement_blocks_split_and_allows_consensus(self) -> None:
         service = PredictorService.__new__(PredictorService)
@@ -139,6 +196,24 @@ class SignalFeatureTests(unittest.TestCase):
         self.assertTrue(policy["allowed"])
         self.assertGreater(policy["evGate"]["avgPnl"], 0.02)
         self.assertEqual(policy["evGate"]["selectedScope"], "exact_price_time_vol")
+
+    def test_trade_gate_uses_ask_adjusted_break_even_instead_of_fixed_58(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service._trade_performance_rows = lambda: [
+            self.trade_row(i, actual=1 if i < 5 else 0, side="YES", ask=0.12, horizon=60, minutes_to_close=12)
+            for i in range(20)
+        ]
+        policy = service._trade_quality_policy(
+            self.forecast_for_policy(),
+            {"side": "YES", "ask": 0.12, "edge": 0.60, "probability": 0.70},
+            "YES",
+            0.02,
+        )
+
+        self.assertTrue(policy["allowed"])
+        self.assertAlmostEqual(policy["breakEvenHitRate"], 0.14)
+        self.assertAlmostEqual(policy["requiredTradeHitRate"], 0.22)
+        self.assertGreater(policy["tradeHitRate"], policy["requiredTradeHitRate"])
 
     def test_historical_feature_ev_gate_blocks_bad_fee_adjusted_buy(self) -> None:
         service = PredictorService.__new__(PredictorService)

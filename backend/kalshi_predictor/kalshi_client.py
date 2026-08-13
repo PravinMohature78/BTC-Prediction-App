@@ -81,7 +81,7 @@ class KalshiClient:
         except HttpError:
             pass
         if markets:
-            return markets
+            return self._sort_live_markets(markets, limit)
         for series in BTC_SERIES:
             try:
                 for event in self.list_events(series_ticker=series, limit=20).get("events", []):
@@ -90,8 +90,24 @@ class KalshiClient:
                         markets.append(self._to_selection(market, "btc-series"))
             except HttpError:
                 continue
-        markets.sort(key=lambda m: (m.yes_bid is not None and m.yes_ask is not None, m.liquidity or 0.0), reverse=True)
-        return markets[:limit]
+        return self._sort_live_markets(markets, limit)
+
+    def _sort_live_markets(self, markets: list[MarketSelection], limit: int) -> list[MarketSelection]:
+        now = time.time()
+        return sorted(markets, key=lambda market: self._live_market_sort_key(market, now))[:limit]
+
+    def _live_market_sort_key(self, market: MarketSelection, now: float) -> tuple[float, float, float, float]:
+        close_ts = self._parse_ts(market.close_time)
+        if close_ts is None:
+            live_penalty = 2.0
+            closeness = 10**9
+        else:
+            delta = close_ts - now
+            live_penalty = 0.0 if delta >= -300 else 1.0
+            closeness = abs(delta)
+        has_quotes = 0.0 if market.yes_bid is not None and market.yes_ask is not None else 1.0
+        liquidity = -(market.liquidity or 0.0)
+        return (live_penalty, closeness, has_quotes, liquidity)
 
     def _discover_from_btc_series(self) -> MarketSelection | None:
         best: tuple[float, dict[str, Any]] | None = None

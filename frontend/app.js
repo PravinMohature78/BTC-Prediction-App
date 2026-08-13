@@ -73,6 +73,8 @@ const els = {
   paperPositiveMeta: document.querySelector("#paperPositiveMeta"),
   paperTrustedPnl: document.querySelector("#paperTrustedPnl"),
   paperTrustedMeta: document.querySelector("#paperTrustedMeta"),
+  paperLedgerPnl: document.querySelector("#paperLedgerPnl"),
+  paperLedgerMeta: document.querySelector("#paperLedgerMeta"),
   paperSkippedPnl: document.querySelector("#paperSkippedPnl"),
   paperSkippedMeta: document.querySelector("#paperSkippedMeta"),
   performanceRows: document.querySelector("#performanceRows"),
@@ -615,8 +617,9 @@ function renderForecast(forecast) {
     confidence: "low",
     trainedSamples: 0,
   };
-  box.direction.textContent = eventCallText(outcome);
-  box.direction.className = outcome.predictedSide === "NO" ? "down" : "up";
+  const firstCallPending = isFirstCallPending(forecast);
+  box.direction.textContent = firstCallPending ? firstCallPendingLabel(forecast) : eventCallText(outcome);
+  box.direction.className = firstCallPending ? "wait" : outcome.predictedSide === "NO" ? "down" : "up";
   box.yes.textContent = fmtPct.format(outcome.yesProbability);
   box.yes.className = "yes";
   box.no.textContent = fmtPct.format(outcome.noProbability);
@@ -629,7 +632,10 @@ function renderForecast(forecast) {
   const drift = typeof forecast.priceDriftFromModel === "number" ? ` Live drift ${fmtMove.format(forecast.priceDriftFromModel * 100)}%.` : "";
   const raw = typeof forecast.rawYesProbability === "number" ? ` Raw model YES ${fmtPct.format(forecast.rawYesProbability)}.` : "";
   const lock = forecast.predictionLock || {};
-  const lockText = lock.lockedAt ? ` Single event call locked at ${fmtTime.format(new Date(lock.lockedAt * 1000))}; live BTC ticks do not change this call.` : "";
+  const pendingLock = forecast.firstPredictionLock || {};
+  const lockText = firstCallPending
+    ? ` ${firstCallPendingDetail(forecast)}`
+    : lock.lockedAt ? ` Single event call locked at ${fmtTime.format(new Date(lock.lockedAt * 1000))}; live BTC ticks do not change this call.` : "";
   const past = forecast.pastData || {};
   const pastText = past.samples ? ` Past Kalshi ${past.seriesTicker || "BTC"} outcomes: ${past.samples}, YES rate ${fmtPct.format(past.yesRate || 0)}, prior weight ${fmtPct.format(past.blendWeight || 0)}.` : "";
   const learning = outcome.trainedSamples ? ` ML trained on ${outcome.trainedSamples} logged outcomes.` : " ML is collecting your logged predictions as events resolve.";
@@ -671,7 +677,7 @@ function renderForecast(forecast) {
     box.plan.title = plan.summary || "";
     box.plan.className = box.bet.className;
   }
-  const finalCall = cleanSentence(bet.reason || signal);
+  const finalCall = firstCallPending ? firstCallPendingDetail(forecast) : cleanSentence(bet.reason || signal);
   const planText = plan.summary ? ` Execution: ${plan.summary}` : "";
   const ladderText = ladderPlanText ? ` ${ladderPlanText}` : "";
   const closeText = forecast.projectedClosePrice ? ` Projected close ${fmtUsd.format(forecast.projectedClosePrice)}${forecast.projectedCloseLow && forecast.projectedCloseHigh ? `, range ${fmtUsd.format(forecast.projectedCloseLow)}-${fmtUsd.format(forecast.projectedCloseHigh)}` : ""}.` : "";
@@ -731,6 +737,7 @@ function renderModelOutput(forecast) {
     noProbability: forecast.noProbability,
     predictedSide: forecast.yesProbability >= forecast.noProbability ? "YES" : "NO",
   };
+  const firstCallPending = isFirstCallPending(forecast);
   const contract = forecast.selectedContract || forecast.contract || {};
   const bet = forecast.betSignal || {};
   const policyText = tradePolicyText(bet.tradePolicy);
@@ -755,8 +762,8 @@ function renderModelOutput(forecast) {
     typeof bet.edge === "number" ? `fee edge ${fmtSignedPercent(bet.edge)}` : "",
     forecast.professionalPrediction?.suggestedAction?.action ? `AI ${forecast.professionalPrediction.suggestedAction.action}` : "",
   ].filter(Boolean).join(" · ");
-  target.call.textContent = eventCallText(outcome);
-  target.call.className = outcome.predictedSide === "NO" ? "down" : "up";
+  target.call.textContent = firstCallPending ? firstCallPendingLabel(forecast) : eventCallText(outcome);
+  target.call.className = firstCallPending ? "wait" : outcome.predictedSide === "NO" ? "down" : "up";
   const updatedOutcome = latestOutcomeFromForecast(forecast, outcome);
   if (target.updated) {
     target.updated.textContent = eventCallText(updatedOutcome);
@@ -910,7 +917,7 @@ function renderPerformance(payload) {
   renderVolatilityMetric(els.perfVolNormal, "Normal vol", volatilityGroups, filteredVolatilityGroups, selectedVolatility, "normal");
   renderVolatilityMetric(els.perfVolHigh, "High vol", volatilityGroups, filteredVolatilityGroups, selectedVolatility, "high");
   els.perfBets.textContent = `BET calls: ${summary.betResolved || 0} resolved · ${formatMaybePct(summary.betHitRate)} hit`;
-  renderPaperTradeStats(payload.filteredPaperTrading || payload.paperTrading || {});
+  renderPaperTradeStats(payload.filteredPaperTrading || payload.paperTrading || {}, payload.paperLedger || {});
   if (els.perfWorker) {
     const lastOutcome = background.lastOutcomeSyncAt ? fmtTime.format(new Date(background.lastOutcomeSyncAt * 1000)) : "--";
     const lastPrediction = background.lastPredictionAt ? fmtTime.format(new Date(background.lastPredictionAt * 1000)) : "--";
@@ -928,7 +935,7 @@ function renderPerformance(payload) {
   renderPerformancePage(payload);
 }
 
-function renderPaperTradeStats(paper = {}) {
+function renderPaperTradeStats(paper = {}, ledger = {}) {
   const all = paper.allPricedCandidates || {};
   const positive = paper.positiveEdgeCandidates || {};
   const trusted = paper.trustedBuys || {};
@@ -936,6 +943,7 @@ function renderPaperTradeStats(paper = {}) {
   setPaperMetric(els.paperPnl, els.paperPnlMeta, all, "priced candidates");
   setPaperMetric(els.paperPositivePnl, els.paperPositiveMeta, positive, "positive-edge candidates");
   setPaperMetric(els.paperTrustedPnl, els.paperTrustedMeta, trusted, "trusted BUY calls");
+  setLedgerMetric(els.paperLedgerPnl, els.paperLedgerMeta, ledger.modelBuys || {});
   setPaperMetric(els.paperSkippedPnl, els.paperSkippedMeta, skipped, "skipped positive-edge candidates");
 }
 
@@ -951,6 +959,23 @@ function setPaperMetric(valueEl, metaEl, bucket = {}, label = "candidates") {
   if (metaEl) {
     const roi = bucket.roiOnCost == null ? "--" : formatMaybePct(bucket.roiOnCost);
     metaEl.textContent = `${count.toLocaleString()} ${label} · ${formatMaybePct(bucket.hitRate)} hit · ROI ${roi}`;
+  }
+}
+
+function setLedgerMetric(valueEl, metaEl, bucket = {}) {
+  if (!valueEl && !metaEl) return;
+  const resolved = Number(bucket.resolved || 0);
+  const total = Number(bucket.total || 0);
+  const pending = Number(bucket.pending || 0);
+  const pnl = Number(bucket.totalPnl || 0);
+  if (valueEl) {
+    valueEl.textContent = resolved ? formatSignedDollars(pnl) : "--";
+    valueEl.classList.toggle("positive", resolved > 0 && pnl > 0);
+    valueEl.classList.toggle("negative", resolved > 0 && pnl < 0);
+  }
+  if (metaEl) {
+    const roi = bucket.roiOnCost == null ? "--" : formatMaybePct(bucket.roiOnCost);
+    metaEl.textContent = `${resolved.toLocaleString()} resolved · ${pending.toLocaleString()} pending · ${total.toLocaleString()} stored · ${formatMaybePct(bucket.hitRate)} hit · ROI ${roi}`;
   }
 }
 
@@ -1082,7 +1107,11 @@ function renderPerformanceRow(row) {
   const generated = row.generatedAt ? fmtTime.format(new Date(row.generatedAt * 1000)) : "--";
   const closes = row.closeTime ? fmtTime.format(new Date(row.closeTime)) : "--";
   const updated = row.lastUpdatedAt && row.lastUpdatedAt !== row.generatedAt ? `updated ${fmtTime.format(new Date(row.lastUpdatedAt * 1000))}` : "";
-  const model = `${row.predictedSide || "--"} · YES ${formatMaybePct(row.yesProbability)} / NO ${formatMaybePct(row.noProbability)}`;
+  const officialFirstCall = row.isOfficialFirstCall !== false;
+  const lockStatus = row.lockedAt ? `locked ${fmtTime.format(new Date(row.lockedAt * 1000))}` : row.firstCallStatus || "";
+  const model = officialFirstCall
+    ? `${row.predictedSide || "--"} · YES ${formatMaybePct(row.yesProbability)} / NO ${formatMaybePct(row.noProbability)}`
+    : "NOT SCORED · waiting for official first call";
   const updatedModel = updatedEventCallFromRow(row);
   const actionLabel = tradeDecisionLabel(row.betDecisionLabel, row.betAction, row.betSide);
   const action = row.betAction ? `${actionLabel}${typeof row.betEdge === "number" ? ` fee edge ${fmtSignedPercent(row.betEdge)}` : ""}` : "--";
@@ -1104,7 +1133,9 @@ function renderPerformanceRow(row) {
     ? `Projected close ${fmtUsd.format(row.projectedClosePrice)}${row.projectedCloseLow && row.projectedCloseHigh ? ` (${fmtUsd.format(row.projectedCloseLow)}-${fmtUsd.format(row.projectedCloseHigh)})` : ""}`
     : "";
   const volatility = row.volatilityRegime ? `Volatility ${row.volatilityRegime}${row.volatilityReason ? ` (${row.volatilityReason})` : ""}` : "";
-  const change = row.lastPredictionChange?.summary || (row.predictionChangeCount ? `${row.predictionChangeCount} prediction changes` : "No material change");
+  const change = officialFirstCall
+    ? row.lastPredictionChange?.summary || (row.predictionChangeCount ? `${row.predictionChangeCount} prediction changes` : "No material change")
+    : "Warmup only; excluded from hit rate";
   const details = [
     row.title || "",
     projected,
@@ -1118,7 +1149,7 @@ function renderPerformanceRow(row) {
       <td>${escapeHtml(generated)}${updated ? `<small>${escapeHtml(updated)}</small>` : ""}</td>
       <td>${escapeHtml(`${row.horizonMinutes || "--"}m`)}<small>closes ${escapeHtml(closes)}</small></td>
       <td>${escapeHtml(eventText)}</td>
-      <td>${escapeHtml(model)}</td>
+      <td>${escapeHtml(model)}${lockStatus ? `<small>${escapeHtml(lockStatus)}</small>` : ""}</td>
       <td>${escapeHtml(updatedModel)}</td>
       <td>${escapeHtml(action)}<small>${escapeHtml(priceParts || "No price")}</small></td>
       <td>${escapeHtml(change)}</td>
@@ -1316,6 +1347,36 @@ function historicalFeatureText(model = {}) {
 
 function eventCallText(outcome = {}) {
   return `${outcome.predictedSide || "--"} · YES ${formatMaybePct(outcome.yesProbability)} / NO ${formatMaybePct(outcome.noProbability)}`;
+}
+
+function isFirstCallPending(forecast = {}) {
+  const lock = forecast.predictionLock || {};
+  const pending = forecast.firstPredictionLock || {};
+  return Boolean(pending) && pending.locked === false && !lock.lockedAt;
+}
+
+function firstCallPendingLabel(forecast = {}) {
+  const reason = (forecast.firstPredictionLock || {}).reason || "";
+  if (reason === "missed_first_call_window") return "Missed first-call window";
+  if (reason === "low_confidence_near_strike") return "No first call yet";
+  if (reason === "micro_gap_skip") return "Too close to target";
+  return "First call pending";
+}
+
+function firstCallPendingDetail(forecast = {}) {
+  const pending = forecast.firstPredictionLock || {};
+  const reason = pending.reason || "";
+  if (reason === "missed_first_call_window") {
+    const maxStart = Number(pending.maxStartSeconds || 0);
+    return `Missed the ${maxStart ? `${Math.round(maxStart / 60)} minute ` : ""}first-call window. Do not trade this 15m event; it will not count in hit-rate scoring.`;
+  }
+  if (reason === "low_confidence_near_strike") {
+    return "No official first call yet because BTC is too close to the target and confidence is low. Do not trade until a locked call appears early in the event.";
+  }
+  if (reason === "micro_gap_skip") {
+    return "No official first call yet because BTC is almost exactly on the target. Do not trade this unstable setup.";
+  }
+  return `First official call pending: ${reason || "waiting for a stable setup"}. This warmup sample is not scored.`;
 }
 
 function latestOutcomeFromForecast(forecast = {}, fallbackOutcome = {}) {

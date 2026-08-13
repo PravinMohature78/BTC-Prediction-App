@@ -1,0 +1,28 @@
+filebeat.inputs:
+  - type: filestream
+    id: kalshi-btc-app-json-logs
+    enabled: true
+    paths:
+      - /app-logs/*.jsonl
+    parsers:
+      - ndjson:
+          overwrite_keys: true
+          add_error_key: true
+          expand_keys: true
+
+processors:
+  - add_host_metadata: ~
+  - add_docker_metadata: ~
+  - add_fields:
+      target: labels
+      fields:
+        project: btc-kalshi-prediction
+        environment: local-docker
+
+setup.ilm.enabled: false
+setup.template.name: kalshi-btc-app-logs
+setup.template.pattern: kalshi-btc-app-logs-*
+
+output.elasticsearch:
+  hosts: ["http://elasticsearch:9200"]
+  index: kalshi-btc-app-logs-%{+yyyy.MM.dd}
