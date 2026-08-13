@@ -61,25 +61,28 @@ ACCESS_PASSWORD=
 KALSHI_MARKET_TICKER=
 KALSHI_LOOKBACK_DAYS=30
 KALSHI_CANDLE_PERIOD=60
-KALSHI_CACHE_TTL_SECONDS=30
+KALSHI_CACHE_TTL_SECONDS=10
 DATABASE_PATH=data/cache/kalshi_btc_10d.sqlite3
 DATA_RETENTION_DAYS=30
 EVENT_FEE_DOLLARS=0.02
 BACKGROUND_COLLECTOR_ENABLED=true
 BACKGROUND_SPOT_SECONDS=1
-BACKGROUND_PREDICTION_SECONDS=30
+BACKGROUND_PREDICTION_SECONDS=10
 BACKGROUND_OUTCOME_SECONDS=45
 BACKGROUND_HISTORY_SECONDS=300
 OUTCOME_CHECK_LIMIT=120
 FIRST_PREDICTION_STABILIZE_SECONDS=15
-FIRST_PREDICTION_SAMPLE_SECONDS=15
+FIRST_PREDICTION_SAMPLE_SECONDS=5
 FIRST_PREDICTION_MIN_SAMPLES=3
+FIRST_PREDICTION_MAX_START_SECONDS=210
 ANTHROPIC_API_KEY=
 ```
 
 `KALSHI_MARKET_TICKER` is optional but recommended for production use. If empty, the backend first checks Kalshi BTC crypto series such as `KXBTCD`, then falls back to general market discovery. Exact ticker configuration is more reliable because Kalshi event names and available chart history change.
 
 Current Kalshi BTC markets may have very little history immediately after opening. In that case the app does not fake confidence; it falls back to market-implied or locally computed probability and shows a warning.
+
+Live predictions do not download Kalshi market history on every 10-second refresh. `TOP_MARKETS_FOR_HISTORY=0` keeps first-call latency low; historical learning comes from the SQLite backfill tables and resolved-outcome sync instead.
 
 Claude inference is optional. Add `ANTHROPIC_API_KEY` in `.env` to enable server-side calls to `claude-sonnet-4-6`. Without a key, the app uses the local fallback model.
 
@@ -91,7 +94,7 @@ This means the visible `Ends YES` / `Ends NO` percentages improve only after eno
 
 The service also caches resolved historical Kalshi BTC markets in SQLite and blends those old outcomes into the current forecast with a shrinkage prior, so the model uses more than the current live quote.
 
-For current events, the app treats the first locked prediction as the official call. New 15-minute events intentionally sample for about `FIRST_PREDICTION_STABILIZE_SECONDS` before that first call is locked. Later model movement is shown as “changed since first call,” but dashboard hit rate and Brier score are calculated from the first locked prediction.
+For current events, the app treats the first locked prediction as the official call. New 15-minute events intentionally sample for about `FIRST_PREDICTION_STABILIZE_SECONDS` before that first call is locked. If the event is already past `FIRST_PREDICTION_MAX_START_SECONDS`, the app marks the event as a missed first-call window instead of creating a late scored prediction. Later model movement is shown as “changed since first call,” but dashboard hit rate and Brier score are calculated from the first locked prediction.
 
 ## 10-Day SQLite Store
 
@@ -171,6 +174,74 @@ Or run the wrapper:
 ```bash
 docker compose exec kalshi-btc-predictor python scripts/backfill_history.py --days 90
 ```
+
+## Observability
+
+The default stack exposes app metrics at `/metrics`, routes them through OpenTelemetry Collector, stores them in Prometheus, and shows them in Grafana at `http://localhost:3000`.
+
+Telemetry flow:
+
+```text
+kalshi-btc-predictor /metrics
+  -> OpenTelemetry Collector prometheus receiver
+  -> OpenTelemetry Collector prometheus exporter :9464
+  -> Prometheus
+  -> Grafana
+```
+
+The OpenTelemetry Collector also tails app JSON logs from `data/cache/logs/*.jsonl` through a `filelog` receiver and accepts future OTLP telemetry on local ports:
+
+```text
+OTLP gRPC: http://127.0.0.1:4317
+OTLP HTTP: http://127.0.0.1:4318
+Collector health: http://127.0.0.1:13133
+```
+
+Prometheus scrapes the collector's Prometheus exporter inside Docker at `otel-collector:9464/metrics`.
+
+The collector config is in:
+
+```text
+config/otel-collector.yml
+```
+
+Elastic log search is available as an optional Docker Compose profile. The app writes ECS-shaped JSON lines to:
+
+```text
+data/cache/logs/app.jsonl
+```
+
+Start Elasticsearch, Kibana, and Filebeat locally:
+
+```bash
+docker compose --profile elastic up -d
+```
+
+Kibana runs at:
+
+```text
+http://localhost:5601
+```
+
+Create a Kibana data view for:
+
+```text
+kalshi-btc-app-logs-*
+```
+
+Useful log fields include:
+
+- `event.action`
+- `btc.horizon_minutes`
+- `btc.ticker`
+- `btc.first_call.side`
+- `btc.updated_call.side`
+- `btc.prediction.changed`
+- `btc.trade.decision`
+- `btc.trade.blockers`
+- `http.response.status_code`
+
+For local safety, Elasticsearch and Kibana ports are bound to `127.0.0.1` and the Elastic services are not started unless the `elastic` profile is enabled. Do not expose those ports publicly without enabling Elastic security and credentials.
 
 ## Fee-Aware Buy Calls
 

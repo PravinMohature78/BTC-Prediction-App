@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import json
+import logging
 import math
 import re
 import threading
@@ -38,6 +39,7 @@ from .settings import Settings
 
 EVENT_LOCK_VERSION = 14
 MICRO_GAP_THRESHOLD_PCT = 0.010
+LOGGER = logging.getLogger("kalshi_btc.predictor")
 
 
 class PredictorService:
@@ -57,10 +59,12 @@ class PredictorService:
         self.store = TenDayStore(Path(settings.database_path), settings.data_retention_days)
         self._background_prediction_refreshing = False
         self._background_outcome_refreshing = False
+        self._background_history_refreshing = False
         self._background_lock = threading.Lock()
         self._backfill_lock = threading.Lock()
         self._outcome_lock = threading.Lock()
         self._background_stop = threading.Event()
+        self._first_call_repair_last_at = 0
         self._backfill_state: dict[str, Any] = {
             "running": False,
             "lastStartedAt": None,
@@ -85,6 +89,7 @@ class PredictorService:
         }
         self._seed_resolved_outcomes_from_history()
         self._sync_database_from_log()
+        self._repair_first_calls_from_locks()
         self._retrain_learning_from_database()
         if self.settings.background_collector_enabled:
             self._start_background_collector()
@@ -103,6 +108,7 @@ class PredictorService:
             "firstPredictionStabilizeSeconds": self.settings.first_prediction_stabilize_seconds,
             "firstPredictionSampleSeconds": self.settings.first_prediction_sample_seconds,
             "firstPredictionMinSamples": self.settings.first_prediction_min_samples,
+            "firstPredictionMaxStartSeconds": self.settings.first_prediction_max_start_seconds,
             "background": self.background_status(),
         }
 
@@ -122,6 +128,7 @@ class PredictorService:
         else:
             self._schedule_outcome_refresh()
         self._sync_database_from_log()
+        self._repair_first_calls_from_locks()
         rows = self.store.learning_rows(limit=20000)
         if rows:
             self.learning.retrain(rows[:5000])
@@ -141,10 +148,17 @@ class PredictorService:
                 filters=filters or {},
             )
             source = "prediction_log"
-        return {**payload, "cache": "miss" if refresh else "local", "source": source, "background": self.background_status()}
+        return {
+            **payload,
+            "cache": "miss" if refresh else "local",
+            "source": source,
+            "paperLedger": self.store.paper_trade_ledger_summary(),
+            "background": self.background_status(),
+        }
 
     def database(self) -> dict[str, Any]:
         self._sync_database_from_log()
+        self._repair_first_calls_from_locks()
         return {**self.store.stats(), "backfill": self.backfill_status(), "background": self.background_status()}
 
     def backfill(self, days: int = 30, run: bool = False, max_events_per_series: int | None = None) -> dict[str, Any]:
@@ -196,6 +210,15 @@ class PredictorService:
                 })
             self._cache.pop("past_outcomes", None)
             self._cache.pop("performance", None)
+            LOGGER.info(
+                "historical backfill completed",
+                extra={
+                    "event.action": "historical_backfill_completed",
+                    "kalshi.backfill.days": days,
+                    "kalshi.backfill.max_events_per_series": max_events_per_series,
+                    "kalshi.backfill.result": result,
+                },
+            )
         except Exception as exc:  # noqa: BLE001
             with self._backfill_lock:
                 self._backfill_state.update({
@@ -204,6 +227,14 @@ class PredictorService:
                     "lastError": str(exc),
                     "progress": {"phase": "failed", "error": str(exc), "updatedAt": int(time.time())},
                 })
+            LOGGER.exception(
+                "historical backfill failed",
+                extra={
+                    "event.action": "historical_backfill_failed",
+                    "kalshi.backfill.days": days,
+                    "kalshi.backfill.max_events_per_series": max_events_per_series,
+                },
+            )
 
     def ask(self, query: str) -> dict[str, Any]:
         clean_query = (query or "").strip() or "Should I buy now and show last 5 hours results"
@@ -413,6 +444,7 @@ class PredictorService:
         self.learning.record_prediction(payload)
         self._record_prediction(payload)
         self._record_professional_history(payload)
+        self._log_prediction_payload(payload)
         self._sync_database_from_log()
         payload = self._with_decision_focus(payload)
         self._cache[cache_key] = {"created": time.time(), "payload": payload}
@@ -522,6 +554,12 @@ class PredictorService:
             yes = self._float(outcome.get("yesProbability", forecast.get("yesProbability")))
             latest_yes = self._float(latest.get("yesProbability")) or self._float((forecast.get("predictionChange") or {}).get("currentYesProbability")) or yes
             latest_side = latest.get("predictedSide") or (forecast.get("predictionChange") or {}).get("currentSide") or outcome.get("predictedSide")
+            first_call_status = self._first_call_status(forecast)
+            first_call_label = (
+                first_call_status
+                if first_call_status in {"PENDING", "MISSED", "UNSCORED"}
+                else f"{outcome.get('predictedSide') or '--'} {self._fmt_pct(yes)}"
+            )
             recommendations.append({
                 "horizonMinutes": forecast_horizon,
                 "horizonLabel": "15m" if forecast_horizon <= 15 else "60m",
@@ -529,7 +567,7 @@ class PredictorService:
                 "eventTicker": contract.get("eventTicker") or "",
                 "strikeLabel": contract.get("strikeLabel") or "",
                 "closeTime": contract.get("closeTime") or "",
-                "firstCall": f"{outcome.get('predictedSide') or '--'} {self._fmt_pct(yes)}",
+                "firstCall": first_call_label,
                 "latestCall": f"{latest_side or '--'} {self._fmt_pct(latest_yes)}",
                 "decisionLabel": bet.get("decisionLabel") or ("BUY " + str(bet.get("side") or "") if bet.get("action") == "BET" else "SKIP TRADE"),
                 "action": bet.get("action") or "",
@@ -555,6 +593,24 @@ class PredictorService:
         return f"last {minutes} minutes"
 
     @staticmethod
+    def _is_first_call_pending(forecast: dict[str, Any]) -> bool:
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
+        return bool(pending) and pending.get("locked") is False and not lock.get("lockedAt")
+
+    @classmethod
+    def _first_call_status(cls, forecast: dict[str, Any]) -> str:
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
+        if bool(pending) and pending.get("locked") is False and not lock.get("lockedAt"):
+            return "MISSED" if pending.get("reason") == "missed_first_call_window" else "PENDING"
+        if lock.get("lockedAt"):
+            return "LOCKED"
+        if int(forecast.get("horizonMinutes") or 0) <= 15:
+            return "UNSCORED"
+        return "LOCKED"
+
+    @staticmethod
     def _fmt_cents(value: Any) -> str:
         try:
             if value in (None, ""):
@@ -567,27 +623,124 @@ class PredictorService:
         try:
             self.store.record_spot(btc_price, generated_at)
         except Exception as exc:  # noqa: BLE001
-            print(f"database spot write failed: {exc}")
+            LOGGER.warning(
+                "database spot write failed",
+                extra={"event.action": "database_spot_write_failed", "error.type": type(exc).__name__},
+            )
 
     def _record_prediction(self, payload: dict[str, Any]) -> None:
         try:
             self.store.record_prediction_payload(payload)
         except Exception as exc:  # noqa: BLE001
-            print(f"database prediction write failed: {exc}")
+            LOGGER.warning(
+                "database prediction write failed",
+                extra={"event.action": "database_prediction_write_failed", "error.type": type(exc).__name__},
+            )
 
     def _record_professional_history(self, payload: dict[str, Any]) -> None:
         try:
             for forecast in payload.get("forecasts", []):
                 append_prediction_jsonl(self.professional_history_file, professional_history_record(payload, forecast))
         except Exception as exc:  # noqa: BLE001
-            print(f"professional prediction history write failed: {exc}")
+            LOGGER.warning(
+                "professional prediction history write failed",
+                extra={"event.action": "professional_prediction_history_write_failed", "error.type": type(exc).__name__},
+            )
+
+    def _log_prediction_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            generated_at = int(payload.get("generatedAt") or time.time())
+            btc_price = payload.get("btcPrice") if isinstance(payload.get("btcPrice"), dict) else {}
+            recommendation = payload.get("recommendation") if isinstance(payload.get("recommendation"), dict) else {}
+            forecasts = payload.get("forecasts") if isinstance(payload.get("forecasts"), list) else []
+            for forecast in forecasts:
+                if not isinstance(forecast, dict):
+                    continue
+                event_outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+                contract = forecast.get("selectedContract") or forecast.get("contract") or {}
+                latest = forecast.get("latestForecast") if isinstance(forecast.get("latestForecast"), dict) else {}
+                change = forecast.get("predictionChange") if isinstance(forecast.get("predictionChange"), dict) else {}
+                lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+                pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
+                first_call_status = self._first_call_status(forecast)
+                official_first_call = first_call_status == "LOCKED"
+                first_call_side = event_outcome.get("predictedSide") or forecast.get("predictedSide") or ""
+                first_call_yes = self._float(event_outcome.get("yesProbability") or forecast.get("yesProbability"))
+                if not official_first_call:
+                    first_call_side = ""
+                    first_call_yes = None
+                first_signal = forecast.get("firstBetSignal") if isinstance(forecast.get("firstBetSignal"), dict) else {}
+                trade_policy = first_signal.get("tradePolicy") if isinstance(first_signal.get("tradePolicy"), dict) else {}
+                if not trade_policy:
+                    trade_policy = forecast.get("tradePolicy") if isinstance(forecast.get("tradePolicy"), dict) else {}
+                LOGGER.info(
+                    "prediction generated",
+                    extra={
+                        "event.action": "prediction_generated",
+                        "event.created": generated_at,
+                        "btc.spot.usd": self._float(btc_price.get("usd")),
+                        "btc.horizon_minutes": int(forecast.get("horizonMinutes") or 0),
+                        "btc.ticker": contract.get("ticker") or forecast.get("ticker") or latest.get("ticker") or "",
+                        "btc.event_ticker": contract.get("eventTicker") or forecast.get("eventTicker") or latest.get("eventTicker") or "",
+                        "btc.strike": self._float(contract.get("strike") or forecast.get("targetPrice")),
+                        "btc.strike_label": contract.get("strikeLabel") or forecast.get("selectedStrikeLabel") or "",
+                        "btc.first_call.official": official_first_call,
+                        "btc.first_call.status": first_call_status.lower(),
+                        "btc.first_call.reason": pending.get("reason") or "",
+                        "btc.first_call.side": first_call_side,
+                        "btc.first_call.yes_probability": first_call_yes,
+                        "btc.updated_call.side": latest.get("predictedSide") or change.get("currentSide") or "",
+                        "btc.updated_call.yes_probability": self._float(latest.get("yesProbability") or change.get("currentYesProbability")),
+                        "btc.prediction.changed": bool(change.get("changed")),
+                        "btc.prediction.delta_yes_probability": self._float(change.get("deltaYesProbability")),
+                        "btc.prediction_lock.status": lock.get("status") or "",
+                        "btc.prediction_lock.mode": lock.get("mode") or "",
+                        "btc.trade.decision": first_signal.get("decisionLabel") or forecast.get("betDecisionLabel") or recommendation.get("action") or "",
+                        "btc.trade.side": first_signal.get("side") or forecast.get("betSide") or "",
+                        "btc.trade.ask": self._float(first_signal.get("ask") or forecast.get("betAsk")),
+                        "btc.trade.edge": self._float(first_signal.get("edge") or forecast.get("betEdge")),
+                        "btc.trade.allowed": bool(trade_policy.get("allowed")),
+                        "btc.trade.blockers": trade_policy.get("blockers") or [],
+                        "btc.trade.notes": trade_policy.get("notes") or [],
+                        "btc.volatility.regime": forecast.get("volatilityRegime") or "",
+                        "btc.model.mode": payload.get("mode") or "",
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning(
+                "prediction observability log failed",
+                extra={"event.action": "prediction_observability_log_failed", "error.type": type(exc).__name__},
+            )
 
     def _sync_database_from_log(self) -> None:
         try:
             self.store.sync_prediction_log(self.learning.log_file)
             self.store.rebuild_session_hour_rates()
         except Exception as exc:  # noqa: BLE001
-            print(f"database log sync failed: {exc}")
+            LOGGER.warning(
+                "database log sync failed",
+                extra={"event.action": "database_log_sync_failed", "error.type": type(exc).__name__},
+            )
+
+    def _repair_first_calls_from_locks(self) -> dict[str, Any]:
+        try:
+            now = int(time.time())
+            if now - self._first_call_repair_last_at < 60:
+                return {"locksChecked": 0, "rowsRepaired": 0, "skipped": True, "updatedAt": now}
+            self._first_call_repair_last_at = now
+            payload = self._load_json_file(self.event_lock_file) or {}
+            locks = payload.get("locks") if isinstance(payload.get("locks"), dict) else {}
+            result = self.store.repair_first_calls_from_locks(locks)
+            self._background_state["firstCallLocksChecked"] = result.get("locksChecked")
+            self._background_state["firstCallRowsRepaired"] = result.get("rowsRepaired")
+            return result
+        except Exception as exc:  # noqa: BLE001
+            self._background_state["firstCallRepairError"] = str(exc)
+            LOGGER.warning(
+                "database first-call repair failed",
+                extra={"event.action": "database_first_call_repair_failed", "error.type": type(exc).__name__},
+            )
+            return {"locksChecked": 0, "rowsRepaired": 0, "error": str(exc), "updatedAt": int(time.time())}
 
     def _retrain_learning_from_database(self) -> dict[str, Any]:
         try:
@@ -611,6 +764,9 @@ class PredictorService:
     def background_status(self) -> dict[str, Any]:
         return {
             **self._background_state,
+            "predictionRefreshing": self._background_prediction_refreshing,
+            "outcomeRefreshing": self._background_outcome_refreshing,
+            "historyRefreshing": self._background_history_refreshing,
             "spotEverySeconds": self.settings.background_spot_seconds,
             "predictionEverySeconds": self.settings.background_prediction_seconds,
             "outcomeEverySeconds": self.settings.background_outcome_seconds,
@@ -644,23 +800,24 @@ class PredictorService:
                 if now - last_spot >= max(1, self.settings.background_spot_seconds):
                     self._background_collect_spot()
                     last_spot = now
-                if now - last_outcomes >= max(10, self.settings.background_outcome_seconds):
-                    self._refresh_outcomes(max_checks=self.settings.outcome_check_limit)
-                    last_outcomes = now
                 if now - last_prediction >= max(10, self.settings.background_prediction_seconds):
                     self.predict(force=True)
                     self._background_state["lastPredictionAt"] = int(time.time())
                     last_prediction = now
+                if now - last_outcomes >= max(10, self.settings.background_outcome_seconds):
+                    self._schedule_outcome_refresh()
+                    last_outcomes = now
                 if now - last_history >= history_interval:
-                    self._past_outcome_stats(force=True)
-                    self._sync_historical_features_from_store()
-                    self._background_state["lastHistorySyncAt"] = int(time.time())
+                    self._schedule_history_refresh()
                     last_history = now
                 self._background_state["loopCount"] = int(self._background_state.get("loopCount") or 0) + 1
                 self._background_state["lastError"] = ""
             except Exception as exc:  # noqa: BLE001
                 self._background_state["lastError"] = str(exc)
-                print(f"background collector failed: {exc}")
+                LOGGER.exception(
+                    "background collector failed",
+                    extra={"event.action": "background_collector_failed", "error.type": type(exc).__name__},
+                )
             self._background_stop.wait(1.0)
         self._background_state["running"] = False
 
@@ -759,6 +916,29 @@ class PredictorService:
             with self._background_lock:
                 self._background_outcome_refreshing = False
 
+    def _schedule_history_refresh(self) -> None:
+        with self._background_lock:
+            if self._background_history_refreshing:
+                return
+            self._background_history_refreshing = True
+        thread = threading.Thread(target=self._background_history_refresh, daemon=True)
+        thread.start()
+
+    def _background_history_refresh(self) -> None:
+        try:
+            self._past_outcome_stats(force=True)
+            self._sync_historical_features_from_store()
+            self._background_state["lastHistorySyncAt"] = int(time.time())
+        except Exception as exc:  # noqa: BLE001
+            self._background_state["lastError"] = str(exc)
+            LOGGER.exception(
+                "background history refresh failed",
+                extra={"event.action": "background_history_refresh_failed", "error.type": type(exc).__name__},
+            )
+        finally:
+            with self._background_lock:
+                self._background_history_refreshing = False
+
     def _refresh_outcomes(self, max_checks: int) -> dict[str, Any]:
         if not self._outcome_lock.acquire(blocking=False):
             return self.learning.status()
@@ -809,12 +989,18 @@ class PredictorService:
                 continue
             active_keys.add(key)
             existing = locks.get(key)
-            if (
+            existing_is_valid = (
                 isinstance(existing, dict)
                 and existing.get("lockVersion") == EVENT_LOCK_VERSION
                 and isinstance(existing.get("forecast"), dict)
                 and self._lock_matches_forecast(existing["forecast"], forecast)
-            ):
+            )
+            if existing_is_valid and self._existing_lock_missed_first_call_window(existing, forecast):
+                locks.pop(key, None)
+                existing = None
+                existing_is_valid = False
+                changed = True
+            if existing_is_valid:
                 first_forecast = existing["forecast"]
                 change = self._prediction_change(first_forecast, forecast)
                 locked = self._locked_forecast_with_current_trade(first_forecast, forecast)
@@ -840,24 +1026,34 @@ class PredictorService:
                 changed = changed or change["changed"]
                 locked_forecasts.append(locked)
                 continue
+            seconds_to_close = self._seconds_to_close(forecast)
+            seconds_since_event_open = self._seconds_since_event_open(forecast)
             should_lock, lock_reason = self.should_lock_first_call(
                 "15m" if int(forecast.get("horizonMinutes") or 0) <= 15 else "60m",
                 self._first_call_price_distance_pct(forecast),
                 str((forecast.get("eventOutcome") or {}).get("confidence") or "").lower(),
-                self._seconds_since_event_open(forecast),
-                self._seconds_to_close(forecast),
+                seconds_since_event_open,
+                seconds_to_close,
             )
             if not should_lock:
                 unlocked = dict(forecast)
+                summary = (
+                    "Missed the first-call window; this event will not be scored or traded."
+                    if lock_reason == "missed_first_call_window"
+                    else f"First official prediction not locked yet: {lock_reason}."
+                )
                 unlocked["firstPredictionLock"] = {
                     "locked": False,
                     "reason": lock_reason,
                     "priceDistancePct": self._first_call_price_distance_pct(forecast),
+                    "secondsSinceEventOpen": round(seconds_since_event_open, 1),
+                    "secondsToClose": round(seconds_to_close, 1),
+                    "maxStartSeconds": self._first_call_max_start_seconds(),
                     "version": EVENT_LOCK_VERSION,
                 }
                 unlocked["predictionChange"] = {
                     "changed": False,
-                    "summary": f"First official prediction not locked yet: {lock_reason}.",
+                    "summary": summary,
                     "previousSide": None,
                     "currentSide": ((forecast.get("eventOutcome") or {}).get("predictedSide")),
                     "previousYesProbability": None,
@@ -916,13 +1112,59 @@ class PredictorService:
         abs_dist = abs(float(price_distance_pct or 0.0))
         total = max(1.0, float(seconds_to_close or 0.0) + float(seconds_since_event_open or 0.0))
         elapsed_ratio = self._clamp(float(seconds_since_event_open or 0.0) / total, 0.0, 1.0)
+        is_15m = str(horizon).lower().startswith("15")
+        if is_15m and float(seconds_since_event_open or 0.0) > self._first_call_max_start_seconds():
+            return False, "missed_first_call_window"
         if elapsed_ratio > 0.80:
             return True, "forced_final_window"
-        if str(horizon).lower().startswith("15") and abs_dist < MICRO_GAP_THRESHOLD_PCT:
+        guard_active = is_15m and float(seconds_since_event_open or 0.0) < self._first_call_guard_seconds()
+        if guard_active and abs_dist < MICRO_GAP_THRESHOLD_PCT:
             return False, "micro_gap_skip"
-        if str(confidence or "").lower() == "low" and abs_dist < 0.05:
+        if guard_active and str(confidence or "").lower() == "low" and abs_dist < 0.05:
             return False, "low_confidence_near_strike"
+        if is_15m and str(confidence or "").lower() == "low" and abs_dist < 0.05:
+            return True, "guard_stabilized"
         return True, "normal"
+
+    def _first_call_max_start_seconds(self) -> int:
+        settings = getattr(self, "settings", None)
+        value = getattr(settings, "first_prediction_max_start_seconds", 210)
+        try:
+            return max(30, int(value or 210))
+        except (TypeError, ValueError):
+            return 210
+
+    def _first_call_guard_seconds(self) -> int:
+        settings = getattr(self, "settings", None)
+        value = getattr(settings, "first_prediction_stabilize_seconds", 15)
+        try:
+            return max(5, int(value or 15))
+        except (TypeError, ValueError):
+            return 15
+
+    def _existing_lock_missed_first_call_window(self, existing: dict[str, Any], forecast: dict[str, Any]) -> bool:
+        first_forecast = existing.get("forecast") if isinstance(existing, dict) else {}
+        if not isinstance(first_forecast, dict):
+            return False
+        horizon = int(forecast.get("horizonMinutes") or first_forecast.get("horizonMinutes") or 0)
+        if horizon > 15 or horizon <= 0:
+            return False
+        locked_at = self._float(existing.get("lockedAt"))
+        if locked_at is None:
+            return False
+        close_ts = self._parse_ts((forecast.get("selectedContract") or {}).get("closeTime"))
+        if not close_ts:
+            close_ts = self._parse_ts((forecast.get("contract") or {}).get("closeTime"))
+        if not close_ts:
+            close_ts = self._parse_ts(existing.get("closeTime"))
+        if not close_ts:
+            close_ts = self._parse_ts(((first_forecast.get("selectedContract") or {}).get("closeTime")))
+        if not close_ts:
+            close_ts = self._parse_ts(((first_forecast.get("contract") or {}).get("closeTime")))
+        if not close_ts:
+            return False
+        event_open_ts = close_ts - max(60.0, horizon * 60.0)
+        return (locked_at - event_open_ts) > self._first_call_max_start_seconds()
 
     def _first_call_price_distance_pct(self, forecast: dict[str, Any]) -> float:
         pricing = forecast.get("contractPricing") if isinstance(forecast.get("contractPricing"), dict) else {}
@@ -1020,6 +1262,19 @@ class PredictorService:
         wait_seconds = max(0, int(self.settings.first_prediction_stabilize_seconds or 0))
         if horizon > 15 or wait_seconds <= 0:
             return forecast
+        seconds_since_event_open = self._seconds_since_event_open(forecast)
+        remaining_first_call_window = self._first_call_max_start_seconds() - seconds_since_event_open
+        if remaining_first_call_window <= 0:
+            locked = dict(forecast)
+            locked["firstPredictionStabilization"] = {
+                "enabled": True,
+                "skipped": True,
+                "reason": "First-call window already closed.",
+                "sampleCount": 1,
+                "seconds": 0,
+            }
+            return locked
+        wait_seconds = min(wait_seconds, max(0, int(remaining_first_call_window)))
         contract = forecast.get("contract") or {}
         close_ts = self._parse_ts(contract.get("closeTime"))
         now = time.time()
@@ -1187,13 +1442,31 @@ class PredictorService:
         }
 
     def _load_summary(self) -> tuple[dict[str, Any], str]:
+        cache_key = "market_summary"
+        now = time.time()
+        cached = self._cache.get(cache_key)
+        summary_ttl = max(30, int(self.settings.cache_ttl_seconds or 0) * 3)
+        if cached and now - float(cached.get("created") or 0.0) < summary_ttl:
+            return cached.get("summary", simulated_summary()), cached.get("warning", "")
+        snapshot = self._load_snapshot()
+        if snapshot:
+            generated_at = int(snapshot.get("generatedAt") or 0)
+            snapshot_summary = snapshot.get("summary")
+            if (
+                isinstance(snapshot_summary, dict)
+                and generated_at
+                and now - generated_at <= max(90, summary_ttl)
+            ):
+                warning = "Using recent cached Kalshi market summary; live event quotes still refresh."
+                self._cache[cache_key] = {"created": now, "summary": snapshot_summary, "warning": warning}
+                return snapshot_summary, warning
         try:
             markets = self.client.list_btc_markets(self.settings.ticker_filters, self.settings.markets_limit)
             if not markets:
                 raise HttpError("No BTC markets matched configured filters")
             histories: dict[str, Any] = {}
             cutoff_ts = int(time.time()) - self.settings.lookback_days * 86400
-            for market in markets[: self.settings.top_markets_for_history]:
+            for market in markets[: max(0, self.settings.top_markets_for_history)]:
                 try:
                     raw_history = self.client.market_history(market.ticker, self.settings.history_limit)
                     points = parse_history(raw_history, cutoff_ts)
@@ -1216,7 +1489,9 @@ class PredictorService:
                     except HttpError:
                         continue
             summary = summarize_markets(markets, histories, self.settings.lookback_days)
-            return summary, "" if histories else "Kalshi BTC markets were found, but price history was sparse; current market quotes dominate the summary."
+            warning = "" if histories else "Kalshi BTC markets were found, but per-prediction history scan is disabled; stored historical features drive training."
+            self._cache[cache_key] = {"created": now, "summary": summary, "warning": warning}
+            return summary, warning
         except Exception as exc:  # noqa: BLE001
             cached = self._load_snapshot()
             if cached:
@@ -1675,11 +1950,14 @@ class PredictorService:
         side_trade_stats = stats.get("sideTrade") or {}
         ask = self._float(best.get("ask"))
         ev_stats = self._trade_ev_stats(horizon, side, ask, minutes, volatility_regime, fee)
+        required_trade_hit_rate = self._required_trade_hit_rate(ask, fee)
         trust_gate = {
             "status": "collecting",
             "source": "resolved-history",
             "minTradeSamples": 20,
-            "minTradeHitRate": 0.58,
+            "minTradeHitRate": required_trade_hit_rate,
+            "breakEvenHitRate": self._break_even_hit_rate(ask, fee),
+            "minEdgeMargin": 0.08,
             "minEventSamples": 40,
             "minEventHitRate": 0.56,
         }
@@ -1730,13 +2008,16 @@ class PredictorService:
         trade_samples = int(trade_stats.get("samples") or 0)
         if trade_samples >= 20:
             trust_gate.update({
-                "status": "allowed" if trade_hit is not None and trade_hit >= 0.58 else "blocked",
+                "status": "allowed" if trade_hit is not None and trade_hit >= required_trade_hit_rate else "blocked",
                 "source": "resolved-buy-calls",
                 "samples": trade_samples,
                 "hitRate": trade_hit,
             })
-            if trade_hit is not None and trade_hit < 0.58:
-                blockers.append("resolved BUY hit rate is below the 58% real-money trust threshold")
+            if trade_hit is not None and trade_hit < required_trade_hit_rate:
+                blockers.append(
+                    f"resolved BUY hit rate is below the ask-adjusted trust threshold "
+                    f"({trade_hit * 100:.1f}% < {required_trade_hit_rate * 100:.1f}%)"
+                )
         elif event_samples >= 40:
             trust_gate.update({
                 "status": "allowed" if event_hit is not None and event_hit >= 0.56 else "blocked",
@@ -1755,17 +2036,24 @@ class PredictorService:
             blockers.append("not enough resolved history to trust real-money BUY calls")
 
         if trade_samples >= 15:
-            if trade_hit is not None and trade_hit < 0.50:
+            break_even_hit = self._break_even_hit_rate(ask, fee)
+            if trade_hit is not None and break_even_hit is not None and trade_hit < break_even_hit:
                 min_edge += 0.05
-                blockers.append("recent BUY calls have been losing money")
-            elif trade_hit is not None and trade_hit < 0.56:
+                blockers.append(
+                    f"recent BUY calls are below break-even for this ask "
+                    f"({trade_hit * 100:.1f}% < {break_even_hit * 100:.1f}%)"
+                )
+            elif trade_hit is not None and trade_hit < required_trade_hit_rate:
                 min_edge += 0.03
                 notes.append("recent BUY calls need a larger edge")
 
         side_trade_hit = self._float(side_trade_stats.get("hitRate"))
-        if int(side_trade_stats.get("samples") or 0) >= 8 and side_trade_hit is not None and side_trade_hit < 0.56:
+        if int(side_trade_stats.get("samples") or 0) >= 8 and side_trade_hit is not None and side_trade_hit < required_trade_hit_rate:
             min_edge += 0.025
-            blockers.append(f"recent BUY {side} calls are below the side-specific trust threshold")
+            blockers.append(
+                f"recent BUY {side} calls are below the side-specific ask-adjusted threshold "
+                f"({side_trade_hit * 100:.1f}% < {required_trade_hit_rate * 100:.1f}%)"
+            )
 
         ev_samples = int(ev_stats.get("samples") or 0)
         ev_min_samples = int(ev_stats.get("minSamples") or 0)
@@ -1889,6 +2177,8 @@ class PredictorService:
             "minutesToClose": round(float(minutes or 0.0), 2),
             "minRequiredEdge": round(min_edge, 4),
             "minConfidenceMargin": round(min_confidence, 4),
+            "breakEvenHitRate": trust_gate.get("breakEvenHitRate"),
+            "requiredTradeHitRate": trust_gate.get("minTradeHitRate"),
             "probabilityMargin": round(probability_margin, 4),
             "confidenceFloorEdge": round(confidence_floor_edge, 4) if confidence_floor_edge is not None else None,
             "eventSamples": int(event_stats.get("samples") or 0),
@@ -1908,6 +2198,18 @@ class PredictorService:
             "evGate": ev_stats,
             "historicalFeatureEV": historical_feature_ev,
         }
+
+    def _required_trade_hit_rate(self, ask: float | None, fee: float, margin: float = 0.08) -> float:
+        break_even = self._break_even_hit_rate(ask, fee)
+        if break_even is None:
+            return 0.58
+        return self._clamp(break_even + max(0.0, float(margin or 0.0)), 0.08, 0.92)
+
+    def _break_even_hit_rate(self, ask: float | None, fee: float) -> float | None:
+        ask_value = self._float(ask)
+        if ask_value is None:
+            return None
+        return self._clamp(ask_value + max(0.0, float(fee or 0.0)), 0.01, 0.99)
 
     def _historical_feature_ev_gate(
         self,
@@ -1992,6 +2294,10 @@ class PredictorService:
             f"Trade gate requires {float(policy.get('minRequiredEdge') or 0) * 100:.1f}% fee-adjusted edge",
             f"{float(policy.get('minConfidenceMargin') or 0) * 100:.1f}% distance from 50/50",
         ]
+        if policy.get("requiredTradeHitRate") is not None:
+            parts.append(
+                f"ask-adjusted BUY hit threshold {float(policy.get('requiredTradeHitRate') or 0) * 100:.1f}%"
+            )
         if int(policy.get("tradeSamples") or 0) > 0 and policy.get("tradeHitRate") is not None:
             parts.append(
                 f"recent BUY hit rate {float(policy['tradeHitRate']) * 100:.1f}% on {int(policy.get('tradeSamples') or 0)} resolved buys"
@@ -3519,12 +3825,6 @@ class PredictorService:
             if yes_ask > 0.80:
                 return {"strike_distance": 0.18, "kalshi_mid": 0.38, "rule_baseline": 0.12, "price_action": 0.18, "history_ml": 0.14}
             return {"strike_distance": 0.32, "kalshi_mid": 0.16, "rule_baseline": 0.14, "price_action": 0.24, "history_ml": 0.14}
-        if yes_ask > 0.90:
-            return {"strike_distance": 0.15, "kalshi_mid": 0.50, "rule_baseline": 0.10, "price_action": 0.12, "history_ml": 0.13}
-        if yes_ask > 0.80:
-            return {"strike_distance": 0.20, "kalshi_mid": 0.42, "rule_baseline": 0.12, "price_action": 0.13, "history_ml": 0.13}
-        if yes_ask > 0.65:
-            return {"strike_distance": 0.25, "kalshi_mid": 0.28, "rule_baseline": 0.13, "price_action": 0.20, "history_ml": 0.14}
         return {"strike_distance": 0.30, "kalshi_mid": 0.20, "rule_baseline": 0.14, "price_action": 0.22, "history_ml": 0.14}
 
     def compute_trade_entry_probability(

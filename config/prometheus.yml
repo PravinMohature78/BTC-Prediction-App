@@ -15,14 +15,26 @@ alerting:
 
 scrape_configs:
   - job_name: btc_kalshi_app
-    metrics_path: /metrics
     scrape_interval: 15s
     scrape_timeout: 10s
     static_configs:
       - targets:
-          - kalshi-btc-predictor:8080
+          - otel-collector:9464
+
+  - job_name: otel_collector
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - otel-collector:8888
 
   - job_name: prometheus
     static_configs:
       - targets:
           - localhost:9090
+
+  - job_name: bagisto
+    scrape_interval: 10s
+    static_configs:
+      - targets:
+          - bagisto-metrics-exporter:9108

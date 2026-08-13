@@ -9,6 +9,21 @@ services:
       - ./data/cache:/app/data/cache
     restart: unless-stopped
 
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.104.0
+    container_name: btc_otel_collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:13133:13133"
+    volumes:
+      - ./config/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
+      - ./data/cache/logs:/app-logs:ro
+    depends_on:
+      - kalshi-btc-predictor
+
   prometheus:
     image: prom/prometheus:v2.51.0
     container_name: btc_prometheus
@@ -25,7 +40,7 @@ services:
       - "--storage.tsdb.retention.time=30d"
       - "--web.enable-lifecycle"
     depends_on:
-      - kalshi-btc-predictor
+      - otel-collector
 
   grafana:
     image: grafana/grafana:10.4.0
@@ -45,6 +60,49 @@ services:
     depends_on:
       - prometheus
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: btc_elasticsearch
+    profiles:
+      - elastic
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: btc_kibana
+    profiles:
+      - elastic
+    restart: unless-stopped
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      - elasticsearch
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.15.0
+    container_name: btc_filebeat
+    profiles:
+      - elastic
+    user: root
+    restart: unless-stopped
+    command: ["filebeat", "-e", "--strict.perms=false"]
+    volumes:
+      - ./config/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - ./data/cache/logs:/app-logs:ro
+    depends_on:
+      - elasticsearch
+
 volumes:
   prometheus_data:
   grafana_data:
+  elasticsearch_data:

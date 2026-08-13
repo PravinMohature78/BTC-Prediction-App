@@ -11,6 +11,12 @@ from typing import Any
 
 
 class TenDayStore:
+    DEFAULT_FEE = 0.02
+    PAPER_LEDGER_SCOPE = (
+        "(source = 'primary_model_signal' OR source = 'primary_counterfactual' "
+        "OR (source = 'ladder_model_signal' AND decision = 'BET'))"
+    )
+
     def __init__(self, db_path: Path, retention_days: int = 10):
         self.db_path = db_path
         self.retention_days = max(1, int(retention_days or 10))
@@ -122,6 +128,7 @@ class TenDayStore:
                 SELECT yes_probability
                 FROM forecast_predictions
                 WHERE horizon_minutes = ? AND yes_probability IS NOT NULL
+                  AND NOT (horizon_minutes <= 15 AND locked_at IS NULL)
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -149,6 +156,7 @@ class TenDayStore:
                 FROM forecast_predictions fp
                 LEFT JOIN resolved_outcomes ro ON ro.ticker = fp.ticker
                 WHERE fp.yes_probability IS NOT NULL
+                  AND NOT (fp.horizon_minutes <= 15 AND fp.locked_at IS NULL)
                 ORDER BY fp.first_generated_at DESC
                 LIMIT ?
                 """,
@@ -503,7 +511,7 @@ class TenDayStore:
         *,
         same_momentum: bool,
     ) -> list[sqlite3.Row]:
-        params: list[Any] = [horizon, distance, band]
+        params: list[Any] = [horizon, distance, band, horizon]
         momentum_clause = ""
         if same_momentum and momentum is not None and abs(momentum) > 0.00001:
             momentum_clause = "AND return_5m IS NOT NULL AND (return_5m >= 0) = ?"
@@ -515,6 +523,7 @@ class TenDayStore:
             WHERE horizon_minutes = ?
               AND price_distance_pct IS NOT NULL
               AND ABS(price_distance_pct - ?) <= ?
+              AND (? <= 15 OR ABS(price_distance_pct) < 0.5)
               {momentum_clause}
             ORDER BY prediction_ts DESC
             LIMIT 1000
@@ -640,10 +649,11 @@ class TenDayStore:
                 WHERE horizon_minutes = ?
                   AND actual IN (0, 1)
                   AND price_distance_pct IS NOT NULL
+                  AND (? <= 15 OR ABS(price_distance_pct) < 0.5)
                 ORDER BY prediction_ts DESC
                 LIMIT ?
                 """,
-                (horizon, limit),
+                (horizon, horizon, limit),
             ).fetchall()
         return list(reversed(rows))
 
@@ -771,10 +781,15 @@ class TenDayStore:
                 ),
             )
             for forecast in payload.get("forecasts", []):
+                if self._is_unofficial_forecast(forecast):
+                    continue
                 self._insert_forecast(conn, forecast, payload, generated_at)
                 self._insert_contract_quote(conn, forecast.get("contract") or {}, forecast, generated_at, "primary")
+                self._insert_paper_trades_for_forecast(conn, forecast, payload, generated_at, "primary")
                 for row in forecast.get("strikeLadder") or []:
                     self._insert_ladder_quote(conn, row, forecast, generated_at)
+                    self._insert_paper_trades_for_ladder_row(conn, row, forecast, payload, generated_at)
+            self._resolve_paper_trades(conn)
             self._maybe_prune(conn)
 
     def sync_prediction_log(self, log_file: Path) -> None:
@@ -791,10 +806,13 @@ class TenDayStore:
         with self._lock, self._connect() as conn:
             for row in rows:
                 log_row = dict(row)
+                if self._is_unofficial_log_row(log_row):
+                    continue
                 log_row["updatedAt"] = log_row.get("generatedAt")
                 log_row.pop("lastUpdatedAt", None)
                 self._insert_log_row(conn, log_row)
             self._backfill_forecast_outcomes(conn)
+            self._resolve_paper_trades(conn)
             self._maybe_prune(conn)
             self._rebuild_session_hour_rates(conn)
 
@@ -847,7 +865,35 @@ class TenDayStore:
                         int(time.time()),
                     ),
                 )
+                resolved_at = self._parse_time(row.get("closeTime")) or int(time.time())
+                conn.execute(
+                    """
+                    INSERT INTO resolved_outcomes (
+                        ticker, event_ticker, actual, actual_label, resolved_at,
+                        kalshi_status, kalshi_result, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ticker) DO UPDATE SET
+                        event_ticker = excluded.event_ticker,
+                        actual = excluded.actual,
+                        actual_label = excluded.actual_label,
+                        resolved_at = excluded.resolved_at,
+                        kalshi_status = excluded.kalshi_status,
+                        kalshi_result = excluded.kalshi_result,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ticker,
+                        str(row.get("eventTicker") or ""),
+                        actual,
+                        str(row.get("actualLabel") or ("YES" if actual == 1 else "NO")),
+                        resolved_at,
+                        str(row.get("kalshiStatus") or ""),
+                        str(row.get("kalshiResult") or ""),
+                        int(time.time()),
+                    ),
+                )
             self._maybe_prune(conn)
+            self._resolve_paper_trades(conn)
             self._rebuild_session_hour_rates(conn)
 
     def seed_resolved_from_historical(self) -> dict[str, Any]:
@@ -893,6 +939,7 @@ class TenDayStore:
                     ),
                 )
             forecast_rows_resolved = self._backfill_forecast_outcomes(conn)
+            paper_rows_resolved = self._resolve_paper_trades(conn)
             self._maybe_prune(conn)
             self._rebuild_session_hour_rates(conn)
             resolved_count = conn.execute("SELECT COUNT(*) AS count FROM resolved_outcomes").fetchone()
@@ -900,12 +947,14 @@ class TenDayStore:
             "historicalRows": len(rows),
             "resolvedRows": int(resolved_count["count"] or 0),
             "forecastRowsResolved": forecast_rows_resolved,
+            "paperRowsResolved": paper_rows_resolved,
             "updatedAt": int(time.time()),
         }
 
     def backfill_forecast_outcomes(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             forecast_rows_resolved = self._backfill_forecast_outcomes(conn)
+            paper_rows_resolved = self._resolve_paper_trades(conn)
             self._rebuild_session_hour_rates(conn)
             resolved_count = conn.execute("SELECT COUNT(*) AS count FROM resolved_outcomes").fetchone()
             unresolved_count = conn.execute(
@@ -924,10 +973,93 @@ class TenDayStore:
             ).fetchone()
         return {
             "forecastRowsResolved": forecast_rows_resolved,
+            "paperRowsResolved": paper_rows_resolved,
             "resolvedRows": int(resolved_count["count"] or 0),
             "remainingResolvableForecastRows": int(unresolved_count["count"] or 0),
             "updatedAt": int(time.time()),
         }
+
+    def repair_first_calls_from_locks(self, locks: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(locks, dict) or not locks:
+            return {"locksChecked": 0, "rowsRepaired": 0, "updatedAt": int(time.time())}
+        checked = 0
+        repaired = 0
+        with self._lock, self._connect() as conn:
+            for value in locks.values():
+                if not isinstance(value, dict) or not isinstance(value.get("forecast"), dict):
+                    continue
+                forecast = value["forecast"]
+                contract = forecast.get("selectedContract") or forecast.get("contract") or {}
+                horizon = self._int(forecast.get("horizonMinutes"))
+                event_ticker = str(contract.get("eventTicker") or contract.get("event_ticker") or "")
+                ticker = str(contract.get("ticker") or "")
+                if not horizon or not event_ticker or not ticker:
+                    continue
+                outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+                yes = self._float(outcome.get("yesProbability")) or self._float(forecast.get("yesProbability"))
+                if yes is None:
+                    continue
+                yes = self._clamp(yes, 0.01, 0.99)
+                no = self._float(outcome.get("noProbability"))
+                if no is None:
+                    no = 1.0 - yes
+                side = str(outcome.get("predictedSide") or ("YES" if yes >= 0.5 else "NO"))
+                bet = forecast.get("betSignal") if isinstance(forecast.get("betSignal"), dict) else {}
+                locked_at = (
+                    self._int(value.get("lockedAt"))
+                    or self._int((forecast.get("predictionLock") or {}).get("lockedAt") if isinstance(forecast.get("predictionLock"), dict) else None)
+                    or self._int(value.get("updatedAt"))
+                    or int(time.time())
+                )
+                prediction_id = f"{horizon}:{event_ticker}"
+                checked += 1
+                cursor = conn.execute(
+                    """
+                    UPDATE forecast_predictions
+                    SET first_generated_at = ?,
+                        ticker = ?,
+                        event_ticker = ?,
+                        close_time = ?,
+                        strike = ?,
+                        strike_label = ?,
+                        raw_yes_probability = ?,
+                        yes_probability = ?,
+                        no_probability = ?,
+                        predicted_side = ?,
+                        bet_action = ?,
+                        bet_side = ?,
+                        bet_edge = ?,
+                        bet_ask = ?,
+                        bet_fair = ?,
+                        locked_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        locked_at,
+                        ticker,
+                        event_ticker,
+                        str(contract.get("closeTime") or ""),
+                        self._float(contract.get("strike")),
+                        str(contract.get("strikeLabel") or ""),
+                        self._float(forecast.get("rawYesProbability")),
+                        yes,
+                        no,
+                        side,
+                        str(bet.get("action") or ""),
+                        str(bet.get("side") or ""),
+                        self._float(bet.get("edge")),
+                        self._float(bet.get("ask")),
+                        self._float(bet.get("fairPrice")),
+                        locked_at,
+                        prediction_id,
+                    ),
+                )
+                repaired += max(0, int(cursor.rowcount or 0))
+        return {"locksChecked": checked, "rowsRepaired": repaired, "updatedAt": int(time.time())}
+
+    def paper_trade_ledger_summary(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            return self._paper_trade_ledger_summary(conn)
 
     def stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -938,6 +1070,7 @@ class TenDayStore:
                 ("prediction_snapshots", "generated_at"),
                 ("forecast_predictions", "updated_at"),
                 ("contract_quotes", "ts"),
+                ("paper_trades", "generated_at"),
                 ("resolved_outcomes", "resolved_at"),
                 ("historical_kalshi_markets", "updated_at"),
                 ("historical_backfill_features", "prediction_ts"),
@@ -957,6 +1090,7 @@ class TenDayStore:
                 "retentionDays": self.retention_days,
                 "sizeBytes": size_bytes,
                 "tables": tables,
+                "paperLedger": self._paper_trade_ledger_summary(conn),
                 "updatedAt": int(time.time()),
             }
 
@@ -1092,6 +1226,40 @@ class TenDayStore:
                     payload_json TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS paper_trades (
+                    id TEXT PRIMARY KEY,
+                    prediction_id TEXT,
+                    quote_id TEXT,
+                    ticker TEXT NOT NULL,
+                    event_ticker TEXT,
+                    horizon_minutes INTEGER,
+                    generated_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    close_time TEXT,
+                    source TEXT,
+                    decision TEXT,
+                    side TEXT,
+                    ask REAL,
+                    fair_price REAL,
+                    edge REAL,
+                    fee REAL,
+                    cost REAL,
+                    model_yes_probability REAL,
+                    predicted_side TEXT,
+                    volatility_regime TEXT,
+                    minutes_to_close REAL,
+                    price_distance_pct REAL,
+                    spread REAL,
+                    market_mid REAL,
+                    historical_feature_edge REAL,
+                    signal_agreement_score REAL,
+                    actual INTEGER,
+                    won INTEGER,
+                    pnl REAL,
+                    resolved_at INTEGER,
+                    payload_json TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS resolved_outcomes (
                     ticker TEXT PRIMARY KEY,
                     event_ticker TEXT,
@@ -1164,6 +1332,9 @@ class TenDayStore:
                 CREATE INDEX IF NOT EXISTS idx_forecast_event ON forecast_predictions(event_ticker, horizon_minutes);
                 CREATE INDEX IF NOT EXISTS idx_contract_quotes_ts ON contract_quotes(ts);
                 CREATE INDEX IF NOT EXISTS idx_contract_quotes_ticker ON contract_quotes(ticker);
+                CREATE INDEX IF NOT EXISTS idx_paper_trades_generated ON paper_trades(generated_at);
+                CREATE INDEX IF NOT EXISTS idx_paper_trades_ticker ON paper_trades(ticker);
+                CREATE INDEX IF NOT EXISTS idx_paper_trades_source ON paper_trades(source, decision, side);
                 CREATE INDEX IF NOT EXISTS idx_historical_series ON historical_kalshi_markets(series_ticker, updated_at);
                 CREATE INDEX IF NOT EXISTS idx_backfill_series_prediction ON historical_backfill_features(series_ticker, prediction_ts);
                 CREATE INDEX IF NOT EXISTS idx_backfill_horizon_distance ON historical_backfill_features(horizon_minutes, price_distance_pct, prediction_ts);
@@ -1315,6 +1486,8 @@ class TenDayStore:
         latest = payload.get("latestForecast") if isinstance(payload.get("latestForecast"), dict) else {}
         latest_outcome = latest.get("eventOutcome") if isinstance(latest.get("eventOutcome"), dict) else {}
         change = payload.get("predictionChange") if isinstance(payload.get("predictionChange"), dict) else {}
+        if not change and isinstance(payload.get("lastPredictionChange"), dict):
+            change = payload.get("lastPredictionChange") or {}
         bet = payload.get("betSignal") if isinstance(payload.get("betSignal"), dict) else {}
         trade_policy = bet.get("tradePolicy") if isinstance(bet.get("tradePolicy"), dict) else {}
         pricing = payload.get("contractPricing") if isinstance(payload.get("contractPricing"), dict) else {}
@@ -1327,15 +1500,21 @@ class TenDayStore:
         if updated_no is None and updated_yes is not None:
             updated_no = 1.0 - updated_yes
         actual = self._int(row["actual"])
+        horizon = self._int(row["horizon_minutes"]) or 0
+        locked_at = self._int(row["locked_at"])
+        official_first_call = horizon > 15 or locked_at is not None
         return {
             "id": row["id"],
             "ticker": row["ticker"] or "",
             "eventTicker": row["event_ticker"] or "",
             "title": payload.get("title") or "",
             "closeTime": row["close_time"] or "",
-            "horizonMinutes": self._int(row["horizon_minutes"]) or 0,
+            "horizonMinutes": horizon,
             "generatedAt": self._int(row["first_generated_at"]) or 0,
             "lastUpdatedAt": self._int(row["updated_at"]) or self._int(row["first_generated_at"]) or 0,
+            "lockedAt": locked_at,
+            "isOfficialFirstCall": official_first_call,
+            "firstCallStatus": "locked" if official_first_call else "warmup-unscored",
             "modelMode": row["model_mode"] or "",
             "btcPrice": self._float(row["btc_usd"]),
             "strike": self._float(row["strike"]),
@@ -1439,23 +1618,74 @@ class TenDayStore:
                 kalshi_status, kalshi_result, payload_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
+                first_generated_at = CASE
+                    WHEN forecast_predictions.locked_at IS NULL AND excluded.locked_at IS NOT NULL
+                    THEN excluded.first_generated_at
+                    ELSE forecast_predictions.first_generated_at
+                END,
                 updated_at = MAX(forecast_predictions.updated_at, excluded.updated_at),
-                ticker = excluded.ticker,
-                event_ticker = excluded.event_ticker,
-                close_time = excluded.close_time,
-                strike = excluded.strike,
-                strike_label = excluded.strike_label,
-                btc_usd = excluded.btc_usd,
+                ticker = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.ticker
+                    ELSE forecast_predictions.ticker
+                END,
+                event_ticker = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.event_ticker
+                    ELSE forecast_predictions.event_ticker
+                END,
+                close_time = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.close_time
+                    ELSE forecast_predictions.close_time
+                END,
+                strike = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.strike
+                    ELSE forecast_predictions.strike
+                END,
+                strike_label = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.strike_label
+                    ELSE forecast_predictions.strike_label
+                END,
+                btc_usd = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.btc_usd
+                    ELSE forecast_predictions.btc_usd
+                END,
                 model_mode = excluded.model_mode,
-                raw_yes_probability = excluded.raw_yes_probability,
-                yes_probability = excluded.yes_probability,
-                no_probability = excluded.no_probability,
-                predicted_side = excluded.predicted_side,
-                bet_action = excluded.bet_action,
-                bet_side = excluded.bet_side,
-                bet_edge = excluded.bet_edge,
-                bet_ask = excluded.bet_ask,
-                bet_fair = excluded.bet_fair,
+                raw_yes_probability = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.raw_yes_probability
+                    ELSE forecast_predictions.raw_yes_probability
+                END,
+                yes_probability = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.yes_probability
+                    ELSE forecast_predictions.yes_probability
+                END,
+                no_probability = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.no_probability
+                    ELSE forecast_predictions.no_probability
+                END,
+                predicted_side = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.predicted_side
+                    ELSE forecast_predictions.predicted_side
+                END,
+                bet_action = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.bet_action
+                    ELSE forecast_predictions.bet_action
+                END,
+                bet_side = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.bet_side
+                    ELSE forecast_predictions.bet_side
+                END,
+                bet_edge = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.bet_edge
+                    ELSE forecast_predictions.bet_edge
+                END,
+                bet_ask = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.bet_ask
+                    ELSE forecast_predictions.bet_ask
+                END,
+                bet_fair = CASE
+                    WHEN forecast_predictions.locked_at IS NULL THEN excluded.bet_fair
+                    ELSE forecast_predictions.bet_fair
+                END,
+                locked_at = COALESCE(forecast_predictions.locked_at, excluded.locked_at),
                 payload_json = excluded.payload_json,
                 actual = COALESCE(excluded.actual, forecast_predictions.actual),
                 actual_label = COALESCE(excluded.actual_label, forecast_predictions.actual_label),
@@ -1615,7 +1845,444 @@ class TenDayStore:
                 self._float(row.get("edge")),
                 self._json(row),
             ),
+            )
+
+    def _insert_paper_trades_for_forecast(
+        self,
+        conn: sqlite3.Connection,
+        forecast: dict[str, Any],
+        payload: dict[str, Any],
+        generated_at: int,
+        quote_source: str,
+    ) -> None:
+        contract = forecast.get("selectedContract") or forecast.get("contract") or {}
+        ticker = str(contract.get("ticker") or "")
+        horizon = int(forecast.get("horizonMinutes") or 0)
+        if not ticker or not horizon:
+            return
+        event_ticker = str(contract.get("eventTicker") or contract.get("event_ticker") or "")
+        prediction_id = f"{horizon}:{event_ticker or ticker}"
+        quote_id = f"{quote_source}:{generated_at}:{ticker}"
+        bet = forecast.get("betSignal") if isinstance(forecast.get("betSignal"), dict) else {}
+        model_side = str(bet.get("side") or "").upper()
+        if model_side in {"YES", "NO"}:
+            self._insert_paper_trade(
+                conn,
+                prediction_id=prediction_id,
+                quote_id=quote_id,
+                ticker=ticker,
+                event_ticker=event_ticker,
+                horizon=horizon,
+                generated_at=generated_at,
+                close_time=str(contract.get("closeTime") or ""),
+                source=f"{quote_source}_model_signal",
+                decision=str(bet.get("action") or "PASS").upper(),
+                side=model_side,
+                ask=self._float(bet.get("ask")) or self._side_ask(contract, model_side),
+                fair_price=self._side_fair_from_bet_or_forecast(bet, forecast, model_side),
+                edge=self._side_edge_from_bet_or_quote(bet, forecast, contract, model_side),
+                fee=self._float(bet.get("fee")) or self.DEFAULT_FEE,
+                forecast=forecast,
+                quote=contract,
+                payload={"betSignal": bet, "kind": "model-signal"},
+            )
+
+        for side in ("YES", "NO"):
+            ask = self._side_ask(contract, side)
+            fair = self._side_probability_from_forecast(forecast, side)
+            self._insert_paper_trade(
+                conn,
+                prediction_id=prediction_id,
+                quote_id=quote_id,
+                ticker=ticker,
+                event_ticker=event_ticker,
+                horizon=horizon,
+                generated_at=generated_at,
+                close_time=str(contract.get("closeTime") or ""),
+                source=f"{quote_source}_counterfactual",
+                decision="PAPER",
+                side=side,
+                ask=ask,
+                fair_price=fair,
+                edge=self._fee_adjusted_side_edge(fair, ask, self.DEFAULT_FEE),
+                fee=self.DEFAULT_FEE,
+                forecast=forecast,
+                quote=contract,
+                payload={"kind": "counterfactual"},
+            )
+
+    def _insert_paper_trades_for_ladder_row(
+        self,
+        conn: sqlite3.Connection,
+        row: dict[str, Any],
+        forecast: dict[str, Any],
+        payload: dict[str, Any],
+        generated_at: int,
+    ) -> None:
+        ticker = str(row.get("ticker") or "")
+        horizon = int(forecast.get("horizonMinutes") or 0)
+        action = str(row.get("action") or "").upper()
+        row_side = str(row.get("side") or "").upper()
+        if not ticker or not horizon or action != "BET" or row_side not in {"YES", "NO"}:
+            return
+        contract = forecast.get("contract") or forecast.get("selectedContract") or {}
+        event_ticker = str(contract.get("eventTicker") or contract.get("event_ticker") or "")
+        prediction_id = f"{horizon}:{event_ticker or ticker}"
+        quote_id = f"ladder:{generated_at}:{ticker}"
+        quote = {
+            **contract,
+            "ticker": ticker,
+            "eventTicker": event_ticker,
+            "strike": row.get("strike"),
+            "strikeLabel": row.get("strikeLabel"),
+            "closeTime": row.get("closeTime") or contract.get("closeTime"),
+            "yesBid": row.get("yesBid"),
+            "yesAsk": row.get("yesAsk"),
+            "noBid": row.get("noBid"),
+            "noAsk": row.get("noAsk"),
+            "lastPrice": row.get("lastPrice"),
+        }
+        ladder_forecast = {
+            **forecast,
+            "yesProbability": row.get("yesProbability"),
+            "noProbability": row.get("noProbability"),
+            "targetPrice": row.get("strike"),
+            "contractPricing": {
+                **(forecast.get("contractPricing") if isinstance(forecast.get("contractPricing"), dict) else {}),
+                "minutesToClose": row.get("minutesToClose"),
+                "priceDistancePct": row.get("distanceToSpotPct"),
+            },
+            "betSignal": {
+                "action": row.get("action"),
+                "side": row.get("side"),
+                "ask": row.get("ask"),
+                "edge": row.get("edge"),
+                "fairPrice": row.get("fairPrice"),
+                "fee": row.get("fee"),
+                "tradePolicy": row.get("tradePolicy"),
+                "signalAgreement": row.get("signalAgreement"),
+            },
+        }
+        self._insert_paper_trade(
+            conn,
+            prediction_id=prediction_id,
+            quote_id=quote_id,
+            ticker=ticker,
+            event_ticker=event_ticker,
+            horizon=horizon,
+            generated_at=generated_at,
+            close_time=str(quote.get("closeTime") or ""),
+            source="ladder_model_signal",
+            decision=action,
+            side=row_side,
+            ask=self._float(row.get("ask")) or self._side_ask(quote, row_side),
+            fair_price=self._float(row.get("fairPrice")) or self._side_probability_from_forecast(ladder_forecast, row_side),
+            edge=self._float(row.get("edge")),
+            fee=self._float(row.get("fee")) or self.DEFAULT_FEE,
+            forecast=ladder_forecast,
+            quote=quote,
+            payload={"ladderRow": row, "kind": "ladder-model-signal"},
         )
+
+    @staticmethod
+    def _is_pending_first_call(forecast: dict[str, Any]) -> bool:
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
+        return bool(pending) and pending.get("locked") is False and not lock.get("lockedAt")
+
+    def _is_unofficial_forecast(self, forecast: dict[str, Any]) -> bool:
+        horizon = int(forecast.get("horizonMinutes") or 0)
+        if self._is_pending_first_call(forecast):
+            return True
+        if horizon > 15:
+            return False
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        return self._int(lock.get("lockedAt")) is None
+
+    def _is_unofficial_log_row(self, row: dict[str, Any]) -> bool:
+        horizon = int(row.get("horizonMinutes") or 0)
+        if horizon > 15:
+            return False
+        if self._int(row.get("lockedAt")) is not None:
+            return False
+        return True
+
+    def _insert_paper_trade(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        prediction_id: str,
+        quote_id: str,
+        ticker: str,
+        event_ticker: str,
+        horizon: int,
+        generated_at: int,
+        close_time: str,
+        source: str,
+        decision: str,
+        side: str,
+        ask: float | None,
+        fair_price: float | None,
+        edge: float | None,
+        fee: float,
+        forecast: dict[str, Any],
+        quote: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> None:
+        clean_side = str(side or "").upper()
+        ask_value = self._float(ask)
+        fee_value = max(0.0, self._float(fee) if self._float(fee) is not None else self.DEFAULT_FEE)
+        if clean_side not in {"YES", "NO"} or ask_value is None or ask_value <= 0 or ask_value >= 1:
+            return
+        fair_value = self._float(fair_price)
+        edge_value = self._float(edge)
+        if edge_value is None and fair_value is not None:
+            edge_value = self._fee_adjusted_side_edge(fair_value, ask_value, fee_value)
+        pricing = forecast.get("contractPricing") if isinstance(forecast.get("contractPricing"), dict) else {}
+        policy = (forecast.get("betSignal") or {}).get("tradePolicy") if isinstance(forecast.get("betSignal"), dict) else {}
+        if not isinstance(policy, dict):
+            policy = {}
+        hist_ev = policy.get("historicalFeatureEV") if isinstance(policy.get("historicalFeatureEV"), dict) else {}
+        signal_agreement = (forecast.get("betSignal") or {}).get("signalAgreement") if isinstance(forecast.get("betSignal"), dict) else {}
+        if not isinstance(signal_agreement, dict):
+            signal_agreement = policy.get("signalAgreement") if isinstance(policy.get("signalAgreement"), dict) else {}
+        trade_payload = {
+            **payload,
+            "forecast": self._compact_forecast(forecast),
+            "quote": self._compact_contract(quote),
+        }
+        conn.execute(
+            """
+            INSERT INTO paper_trades (
+                id, prediction_id, quote_id, ticker, event_ticker, horizon_minutes,
+                generated_at, updated_at, close_time, source, decision, side,
+                ask, fair_price, edge, fee, cost, model_yes_probability,
+                predicted_side, volatility_regime, minutes_to_close, price_distance_pct,
+                spread, market_mid, historical_feature_edge, signal_agreement_score,
+                actual, won, pnl, resolved_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                decision = excluded.decision,
+                ask = excluded.ask,
+                fair_price = excluded.fair_price,
+                edge = excluded.edge,
+                fee = excluded.fee,
+                cost = excluded.cost,
+                model_yes_probability = excluded.model_yes_probability,
+                predicted_side = excluded.predicted_side,
+                volatility_regime = excluded.volatility_regime,
+                minutes_to_close = excluded.minutes_to_close,
+                price_distance_pct = excluded.price_distance_pct,
+                spread = excluded.spread,
+                market_mid = excluded.market_mid,
+                historical_feature_edge = excluded.historical_feature_edge,
+                signal_agreement_score = excluded.signal_agreement_score,
+                payload_json = excluded.payload_json,
+                actual = COALESCE(paper_trades.actual, excluded.actual),
+                won = COALESCE(paper_trades.won, excluded.won),
+                pnl = COALESCE(paper_trades.pnl, excluded.pnl),
+                resolved_at = COALESCE(paper_trades.resolved_at, excluded.resolved_at)
+            """
+            ,
+            (
+                f"{source}:{generated_at}:{ticker}:{clean_side}",
+                prediction_id,
+                quote_id,
+                ticker,
+                event_ticker,
+                horizon,
+                generated_at,
+                int(time.time()),
+                close_time,
+                source,
+                str(decision or "PAPER").upper(),
+                clean_side,
+                ask_value,
+                fair_value,
+                edge_value,
+                fee_value,
+                ask_value + fee_value,
+                self._float((forecast.get("eventOutcome") or {}).get("yesProbability")) or self._float(forecast.get("yesProbability")),
+                str((forecast.get("eventOutcome") or {}).get("predictedSide") or forecast.get("direction") or ""),
+                str(forecast.get("volatilityRegime") or pricing.get("volatilityRegime") or ""),
+                self._float(pricing.get("minutesToClose")),
+                self._float(pricing.get("priceDistancePct")),
+                self._side_spread(quote, clean_side),
+                self._side_mid(quote, clean_side),
+                self._float(hist_ev.get("edge")) if str(hist_ev.get("side") or "").upper() == clean_side else None,
+                self._float(signal_agreement.get("agreement_score")),
+                None,
+                None,
+                None,
+                None,
+                self._json(trade_payload),
+            ),
+        )
+
+    def _resolve_paper_trades(self, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            """
+            SELECT pt.id, pt.side, pt.ask, pt.fee, ro.actual, ro.resolved_at
+            FROM paper_trades pt
+            JOIN resolved_outcomes ro ON ro.ticker = pt.ticker
+            WHERE ro.actual IN (0, 1)
+              AND (pt.actual IS NULL OR pt.actual NOT IN (0, 1))
+            LIMIT 50000
+            """
+        ).fetchall()
+        for row in rows:
+            side = str(row["side"] or "").upper()
+            actual = self._int(row["actual"])
+            ask = self._float(row["ask"])
+            fee = self._float(row["fee"]) or self.DEFAULT_FEE
+            if side not in {"YES", "NO"} or actual not in (0, 1) or ask is None:
+                continue
+            won = (side == "YES" and actual == 1) or (side == "NO" and actual == 0)
+            cost = ask + fee
+            pnl = (1.0 if won else 0.0) - cost
+            conn.execute(
+                """
+                UPDATE paper_trades
+                SET actual = ?, won = ?, pnl = ?, cost = ?, resolved_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    actual,
+                    1 if won else 0,
+                    round(pnl, 6),
+                    round(cost, 6),
+                    self._int(row["resolved_at"]) or int(time.time()),
+                    int(time.time()),
+                    row["id"],
+                ),
+            )
+        return len(rows)
+
+    def _side_ask(self, quote: dict[str, Any], side: str) -> float | None:
+        return self._float(quote.get("yesAsk" if str(side).upper() == "YES" else "noAsk"))
+
+    def _side_bid(self, quote: dict[str, Any], side: str) -> float | None:
+        return self._float(quote.get("yesBid" if str(side).upper() == "YES" else "noBid"))
+
+    def _side_mid(self, quote: dict[str, Any], side: str) -> float | None:
+        bid = self._side_bid(quote, side)
+        ask = self._side_ask(quote, side)
+        if bid is None or ask is None:
+            return None
+        return (bid + ask) / 2.0
+
+    def _side_spread(self, quote: dict[str, Any], side: str) -> float | None:
+        bid = self._side_bid(quote, side)
+        ask = self._side_ask(quote, side)
+        if bid is None or ask is None:
+            return None
+        return ask - bid
+
+    def _side_probability_from_forecast(self, forecast: dict[str, Any], side: str) -> float | None:
+        outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+        yes = self._float(outcome.get("yesProbability")) or self._float(forecast.get("yesProbability"))
+        no = self._float(outcome.get("noProbability")) or self._float(forecast.get("noProbability"))
+        if no is None and yes is not None:
+            no = 1.0 - yes
+        return yes if str(side).upper() == "YES" else no
+
+    def _side_fair_from_bet_or_forecast(self, bet: dict[str, Any], forecast: dict[str, Any], side: str) -> float | None:
+        if str(bet.get("side") or "").upper() == str(side).upper():
+            fair = self._float(bet.get("fairPrice")) or self._float(bet.get("probability"))
+            if fair is not None:
+                return fair
+        trade_yes = self._float(bet.get("tradeYesProbability"))
+        if trade_yes is not None:
+            return trade_yes if str(side).upper() == "YES" else 1.0 - trade_yes
+        return self._side_probability_from_forecast(forecast, side)
+
+    def _side_edge_from_bet_or_quote(
+        self,
+        bet: dict[str, Any],
+        forecast: dict[str, Any],
+        quote: dict[str, Any],
+        side: str,
+    ) -> float | None:
+        clean_side = str(side).upper()
+        edge = self._float(bet.get("yesEdge" if clean_side == "YES" else "noEdge"))
+        if edge is not None:
+            return edge
+        if clean_side == str(bet.get("side") or "").upper():
+            edge = self._float(bet.get("edge"))
+            if edge is not None:
+                return edge
+        return self._fee_adjusted_side_edge(
+            self._side_fair_from_bet_or_forecast(bet, forecast, clean_side),
+            self._side_ask(quote, clean_side),
+            self._float(bet.get("fee")) or self.DEFAULT_FEE,
+        )
+
+    def _fee_adjusted_side_edge(self, fair: float | None, ask: float | None, fee: float) -> float | None:
+        fair_value = self._float(fair)
+        ask_value = self._float(ask)
+        if fair_value is None or ask_value is None:
+            return None
+        return fair_value - ask_value - max(0.0, float(fee or 0.0))
+
+    def _paper_trade_ledger_summary(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        return {
+            "overall": self._paper_trade_group(conn, self.PAPER_LEDGER_SCOPE),
+            "modelBuys": self._paper_trade_group(conn, "source LIKE ? AND decision = ?", ("%model_signal", "BET")),
+            "modelSignals": self._paper_trade_group(
+                conn,
+                "source = ? OR (source = ? AND decision = ?)",
+                ("primary_model_signal", "ladder_model_signal", "BET"),
+            ),
+            "counterfactual": self._paper_trade_group(conn, "source = ?", ("primary_counterfactual",)),
+            "counterfactualYes": self._paper_trade_group(conn, "source = ? AND side = ?", ("primary_counterfactual", "YES")),
+            "counterfactualNo": self._paper_trade_group(conn, "source = ? AND side = ?", ("primary_counterfactual", "NO")),
+            "byHorizon": [
+                {"horizonMinutes": 15, **self._paper_trade_group(conn, f"{self.PAPER_LEDGER_SCOPE} AND horizon_minutes = ?", (15,))},
+                {"horizonMinutes": 60, **self._paper_trade_group(conn, f"{self.PAPER_LEDGER_SCOPE} AND horizon_minutes = ?", (60,))},
+            ],
+            "updatedAt": int(time.time()),
+        }
+
+    def _paper_trade_group(
+        self,
+        conn: sqlite3.Connection,
+        where: str = "",
+        params: tuple[Any, ...] = (),
+    ) -> dict[str, Any]:
+        clause = f"WHERE {where}" if where else ""
+        row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN actual IN (0, 1) THEN 1 ELSE 0 END) AS resolved,
+                SUM(CASE WHEN actual IN (0, 1) AND won = 1 THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN actual IN (0, 1) AND won = 0 THEN 1 ELSE 0 END) AS losses,
+                SUM(CASE WHEN actual IN (0, 1) THEN COALESCE(pnl, 0) ELSE 0 END) AS pnl,
+                SUM(CASE WHEN actual IN (0, 1) THEN COALESCE(cost, 0) ELSE 0 END) AS cost
+            FROM paper_trades
+            {clause}
+            """,
+            tuple(params),
+        ).fetchone()
+        total = int(row["total"] or 0)
+        resolved = int(row["resolved"] or 0)
+        wins = int(row["wins"] or 0)
+        losses = int(row["losses"] or 0)
+        pnl = float(row["pnl"] or 0.0)
+        cost = float(row["cost"] or 0.0)
+        return {
+            "total": total,
+            "resolved": resolved,
+            "pending": max(0, total - resolved),
+            "wins": wins,
+            "losses": losses,
+            "hitRate": (wins / resolved) if resolved else None,
+            "totalPnl": round(pnl, 4),
+            "avgPnl": round(pnl / resolved, 4) if resolved else None,
+            "totalCost": round(cost, 4),
+            "roiOnCost": round(pnl / cost, 4) if cost > 0 else None,
+        }
 
     def _maybe_prune(self, conn: sqlite3.Connection) -> None:
         now = int(time.time())
@@ -1628,6 +2295,7 @@ class TenDayStore:
         conn.execute("DELETE FROM prediction_snapshots WHERE generated_at < ?", (cutoff,))
         conn.execute("DELETE FROM forecast_predictions WHERE first_generated_at < ?", (cutoff,))
         conn.execute("DELETE FROM contract_quotes WHERE ts < ?", (cutoff,))
+        conn.execute("DELETE FROM paper_trades WHERE generated_at < ?", (cutoff,))
         conn.execute("DELETE FROM resolved_outcomes WHERE COALESCE(resolved_at, updated_at) < ?", (cutoff,))
         conn.execute("DELETE FROM historical_kalshi_markets WHERE updated_at < ?", (cutoff,))
         conn.execute("DELETE FROM historical_backfill_features WHERE prediction_ts < ?", (backfill_cutoff,))

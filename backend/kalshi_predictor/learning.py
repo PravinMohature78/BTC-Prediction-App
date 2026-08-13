@@ -83,16 +83,23 @@ class OnlineCalibrator:
         new_rows = []
         for forecast in payload.get("forecasts", []):
             horizon = int(forecast.get("horizonMinutes") or 0)
+            locked_at = self._locked_at(forecast)
+            if self._is_unofficial_first_call(forecast, horizon, locked_at):
+                continue
             contract = forecast.get("selectedContract") or forecast.get("contract") or {}
-            bet_signal = forecast.get("betSignal") or {}
+            bet_signal = forecast.get("betSignal") if isinstance(forecast.get("betSignal"), dict) else {}
+            first_bet_signal = forecast.get("firstBetSignal") if isinstance(forecast.get("firstBetSignal"), dict) else bet_signal
             ticker = contract.get("ticker") or market_ticker
             event_ticker = contract.get("eventTicker") or market.get("event_ticker", "")
             if not ticker:
                 continue
             key = (event_ticker or ticker, horizon)
             raw_yes = float(forecast.get("rawYesProbability", forecast.get("yesProbability", 0.5)) or 0.5)
-            yes = float(forecast.get("yesProbability") or raw_yes)
-            predicted_side = "YES" if yes >= 0.5 else "NO"
+            outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+            yes = self._safe_float(outcome.get("yesProbability"), None)
+            if yes is None:
+                yes = self._safe_float(forecast.get("yesProbability"), raw_yes) or raw_yes
+            predicted_side = outcome.get("predictedSide") or ("YES" if yes >= 0.5 else "NO")
             change = forecast.get("predictionChange") or {}
             latest_forecast = forecast.get("latestForecast") if isinstance(forecast.get("latestForecast"), dict) else {}
             latest_outcome = latest_forecast.get("eventOutcome") if isinstance(latest_forecast.get("eventOutcome"), dict) else {}
@@ -112,6 +119,8 @@ class OnlineCalibrator:
                 or change.get("currentSide")
                 or ("YES" if (updated_yes if updated_yes is not None else yes) >= 0.5 else "NO")
             )
+            comparison_yes = updated_yes if updated_yes is not None else yes
+            comparison_side = updated_side or predicted_side
             market_yes = self._forecast_market_yes(forecast, market)
             current_strike = contract.get("strike")
             current_strike_label = contract.get("strikeLabel", "")
@@ -119,6 +128,7 @@ class OnlineCalibrator:
                 row = existing_by_key[key]
                 if row.get("actual") in (0, 1):
                     continue
+                has_existing_lock = bool(row.get("lockedAt"))
                 previous_yes = float(row.get("yesProbability") or 0.5)
                 previous_side = row.get("predictedSide") or ("YES" if previous_yes >= 0.5 else "NO")
                 previous_bet = f"{row.get('betAction') or ''} {row.get('betSide') or ''}".strip()
@@ -129,8 +139,8 @@ class OnlineCalibrator:
                 ticker_changed = bool(ticker and previous_ticker and ticker != previous_ticker)
                 changed = (
                     bool(change.get("changed"))
-                    or abs(yes - previous_yes) >= 0.015
-                    or previous_side != predicted_side
+                    or abs(comparison_yes - previous_yes) >= 0.015
+                    or previous_side != comparison_side
                     or previous_bet != current_bet
                     or strike_changed
                     or ticker_changed
@@ -139,15 +149,15 @@ class OnlineCalibrator:
                     history = row.get("predictionChanges")
                     if not isinstance(history, list):
                         history = []
-                    summary = change.get("summary") or f"YES moved {(yes - previous_yes) * 100:+.1f}%."
+                    summary = change.get("summary") or f"Updated YES moved {(comparison_yes - previous_yes) * 100:+.1f}%."
                     if strike_changed:
                         summary += f" Selected strike changed from {previous_strike_label} to {current_strike_label}."
                     next_change = {
                         "at": now,
                         "previousYesProbability": previous_yes,
-                        "currentYesProbability": change.get("currentYesProbability", yes),
+                        "currentYesProbability": change.get("currentYesProbability", comparison_yes),
                         "previousSide": previous_side,
-                        "currentSide": change.get("currentSide", predicted_side),
+                        "currentSide": change.get("currentSide", comparison_side),
                         "previousTradeDecision": previous_bet,
                         "currentTradeDecision": change.get("currentTradeDecision", current_bet),
                         "previousStrikeLabel": previous_strike_label,
@@ -161,33 +171,41 @@ class OnlineCalibrator:
                     row["predictionChanges"] = history[-12:]
                     row["lastPredictionChange"] = row["predictionChanges"][-1]
                 row.update({
-                    "ticker": ticker,
-                    "eventTicker": event_ticker,
-                    "title": contract.get("title") or row.get("title", "") or market.get("title", ""),
-                    "closeTime": contract.get("closeTime") or row.get("closeTime", "") or market.get("close_time", ""),
                     "lastUpdatedAt": now,
                     "modelMode": payload.get("mode", ""),
                     "btcPrice": (payload.get("btcPrice") or {}).get("usd"),
-                    "strike": current_strike,
-                    "strikeLabel": current_strike_label,
                     "marketYes": market_yes,
-                    "rawYesProbability": raw_yes,
-                    "yesProbability": yes,
-                    "noProbability": 1.0 - yes,
-                    "predictedSide": predicted_side,
                     "updatedYesProbability": updated_yes,
                     "updatedNoProbability": updated_no,
                     "updatedPredictedSide": updated_side,
-                    "betAction": bet_signal.get("action", ""),
-                    "betSide": bet_signal.get("side", ""),
-                    "betDecisionLabel": bet_signal.get("decisionLabel", ""),
-                    "betEdge": bet_signal.get("edge"),
-                    "betAsk": bet_signal.get("ask"),
-                    "betFair": bet_signal.get("fairPrice"),
                     "projectedClosePrice": forecast.get("projectedClosePrice"),
                     "projectedCloseLow": forecast.get("projectedCloseLow"),
                     "projectedCloseHigh": forecast.get("projectedCloseHigh"),
                 })
+                if not has_existing_lock and locked_at:
+                    row.update({
+                        "ticker": ticker,
+                        "eventTicker": event_ticker,
+                        "title": contract.get("title") or row.get("title", "") or market.get("title", ""),
+                        "closeTime": contract.get("closeTime") or row.get("closeTime", "") or market.get("close_time", ""),
+                        "generatedAt": locked_at,
+                        "generatedBucket": locked_at // 300,
+                        "strike": current_strike,
+                        "strikeLabel": current_strike_label,
+                        "rawYesProbability": raw_yes,
+                        "yesProbability": yes,
+                        "noProbability": 1.0 - yes,
+                        "predictedSide": predicted_side,
+                        "betAction": first_bet_signal.get("action", ""),
+                        "betSide": first_bet_signal.get("side", ""),
+                        "betDecisionLabel": first_bet_signal.get("decisionLabel", ""),
+                        "betEdge": first_bet_signal.get("edge"),
+                        "betAsk": first_bet_signal.get("ask"),
+                        "betFair": first_bet_signal.get("fairPrice"),
+                        "lockedAt": locked_at,
+                    })
+                elif locked_at and not row.get("lockedAt"):
+                    row["lockedAt"] = locked_at
                 continue
             new_rows.append({
                 "ticker": ticker,
@@ -195,8 +213,8 @@ class OnlineCalibrator:
                 "title": contract.get("title") or market.get("title", ""),
                 "closeTime": contract.get("closeTime") or market.get("close_time", ""),
                 "horizonMinutes": horizon,
-                "generatedAt": now,
-                "generatedBucket": now // 300,
+                "generatedAt": locked_at or now,
+                "generatedBucket": (locked_at or now) // 300,
                 "modelMode": payload.get("mode", ""),
                 "btcPrice": (payload.get("btcPrice") or {}).get("usd"),
                 "strike": current_strike,
@@ -209,12 +227,13 @@ class OnlineCalibrator:
                 "updatedYesProbability": updated_yes,
                 "updatedNoProbability": updated_no,
                 "updatedPredictedSide": updated_side,
-                "betAction": bet_signal.get("action", ""),
-                "betSide": bet_signal.get("side", ""),
-                "betDecisionLabel": bet_signal.get("decisionLabel", ""),
-                "betEdge": bet_signal.get("edge"),
-                "betAsk": bet_signal.get("ask"),
-                "betFair": bet_signal.get("fairPrice"),
+                "betAction": first_bet_signal.get("action", ""),
+                "betSide": first_bet_signal.get("side", ""),
+                "betDecisionLabel": first_bet_signal.get("decisionLabel", ""),
+                "betEdge": first_bet_signal.get("edge"),
+                "betAsk": first_bet_signal.get("ask"),
+                "betFair": first_bet_signal.get("fairPrice"),
+                "lockedAt": locked_at,
                 "projectedClosePrice": forecast.get("projectedClosePrice"),
                 "projectedCloseLow": forecast.get("projectedCloseLow"),
                 "projectedCloseHigh": forecast.get("projectedCloseHigh"),
@@ -486,13 +505,19 @@ class OnlineCalibrator:
         if updated_no is None and updated_yes is not None:
             updated_no = 1.0 - updated_yes
         paper_trade = self._paper_trade_for_row(row)
+        locked_at = self._safe_int(row.get("lockedAt"))
+        horizon = int(row.get("horizonMinutes") or 0)
+        official_first_call = horizon > 15 or locked_at is not None
         return {
             "ticker": row.get("ticker", ""),
             "eventTicker": row.get("eventTicker", ""),
             "title": row.get("title", ""),
-            "horizonMinutes": row.get("horizonMinutes"),
+            "horizonMinutes": horizon or row.get("horizonMinutes"),
             "generatedAt": row.get("generatedAt"),
             "lastUpdatedAt": row.get("lastUpdatedAt"),
+            "lockedAt": locked_at,
+            "isOfficialFirstCall": official_first_call,
+            "firstCallStatus": "locked" if official_first_call else "warmup-unscored",
             "closeTime": row.get("closeTime"),
             "strikeLabel": row.get("strikeLabel", ""),
             "strike": row.get("strike"),
@@ -689,12 +714,36 @@ class OnlineCalibrator:
             "trainedSamples": model.get("trainedSamples", 0),
         }
 
+    def _is_unofficial_first_call(self, forecast: dict[str, Any], horizon: int, locked_at: int | None) -> bool:
+        if self._is_pending_first_call(forecast):
+            return True
+        return int(horizon or 0) <= 15 and locked_at is None
+
+    def _locked_at(self, forecast: dict[str, Any]) -> int | None:
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        return self._safe_int(lock.get("lockedAt"))
+
+    @staticmethod
+    def _is_pending_first_call(forecast: dict[str, Any]) -> bool:
+        lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
+        pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
+        return bool(pending) and pending.get("locked") is False and not lock.get("lockedAt")
+
     @staticmethod
     def _safe_float(value: Any, default: float | None = None) -> float | None:
         try:
             if value in (None, ""):
                 return default
             return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _safe_int(value: Any, default: int | None = None) -> int | None:
+        try:
+            if value in (None, ""):
+                return default
+            return int(float(value))
         except (TypeError, ValueError):
             return default
 
