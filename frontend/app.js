@@ -681,7 +681,12 @@ function renderForecast(forecast) {
   const planText = plan.summary ? ` Execution: ${plan.summary}` : "";
   const ladderText = ladderPlanText ? ` ${ladderPlanText}` : "";
   const closeText = forecast.projectedClosePrice ? ` Projected close ${fmtUsd.format(forecast.projectedClosePrice)}${forecast.projectedCloseLow && forecast.projectedCloseHigh ? `, range ${fmtUsd.format(forecast.projectedCloseLow)}-${fmtUsd.format(forecast.projectedCloseHigh)}` : ""}.` : "";
-  const changeText = forecast.predictionChange?.summary ? ` Prediction change: ${forecast.predictionChange.summary}` : "";
+  const stabilitySummary = forecast.predictionUpdateStability?.summary || "";
+  const changeText = forecast.predictionChange?.summary
+    ? ` Prediction change: ${forecast.predictionChange.summary}`
+    : stabilitySummary
+      ? ` Updated-call stability: ${stabilitySummary}`
+      : "";
   const pricing = forecast.contractPricing || {};
   const historicalFeatureModel = forecast.historicalFeatureModel || outcome.historicalFeatureModel || pricing.historicalFeatureModel || {};
   const historicalFeatureMlText = historicalFeatureText(historicalFeatureModel);
@@ -766,8 +771,13 @@ function renderModelOutput(forecast) {
   target.call.className = firstCallPending ? "wait" : outcome.predictedSide === "NO" ? "down" : "up";
   const updatedOutcome = latestOutcomeFromForecast(forecast, outcome);
   if (target.updated) {
-    target.updated.textContent = eventCallText(updatedOutcome);
+    const stability = forecast.predictionUpdateStability || {};
+    const stableLabel = stability.status && !["stable", "confirmed_change"].includes(stability.status)
+      ? "stable "
+      : "";
+    target.updated.textContent = `${stableLabel}${eventCallText(updatedOutcome)}`.trim();
     target.updated.className = updatedOutcome.predictedSide === "NO" ? "down" : "up";
+    target.updated.title = stability.summary || "";
   }
   target.event.textContent = eventText || "--";
   target.buy.textContent = buyText || "SKIP TRADE";
@@ -777,7 +787,11 @@ function renderModelOutput(forecast) {
     const stabilityText = stability?.enabled && !stability.skipped
       ? ` First call used ${stability.sampleCount} samples over ${Math.round(stability.seconds || 0)}s.`
       : "";
-    target.change.textContent = `${forecast.predictionChange?.summary || "No change from first locked call."}${stabilityText}`;
+    const changeSummary = forecast.predictionChange?.summary || "No change from first locked call.";
+    const updateStabilityText = forecast.predictionUpdateStability?.summary && forecast.predictionUpdateStability.summary !== changeSummary
+      ? ` ${forecast.predictionUpdateStability.summary}`
+      : "";
+    target.change.textContent = `${changeSummary}${stabilityText}${updateStabilityText}`;
   }
   target.close.textContent = closeText;
   target.plan.textContent = [(bet.tradePlan || {}).summary || bet.reason || "--", historicalFeatureMlText, policyText].filter(Boolean).join(" ");
@@ -1134,7 +1148,9 @@ function renderPerformanceRow(row) {
     : "";
   const volatility = row.volatilityRegime ? `Volatility ${row.volatilityRegime}${row.volatilityReason ? ` (${row.volatilityReason})` : ""}` : "";
   const change = officialFirstCall
-    ? row.lastPredictionChange?.summary || (row.predictionChangeCount ? `${row.predictionChangeCount} prediction changes` : "No material change")
+    ? row.lastPredictionChange?.summary
+      || row.predictionUpdateStability?.summary
+      || (row.predictionChangeCount ? `${row.predictionChangeCount} prediction changes` : "No material change")
     : "Warmup only; excluded from hit rate";
   const details = [
     row.title || "",
@@ -1380,7 +1396,7 @@ function firstCallPendingDetail(forecast = {}) {
 }
 
 function latestOutcomeFromForecast(forecast = {}, fallbackOutcome = {}) {
-  const latest = forecast.latestForecast || {};
+  const latest = forecast.stableLatestForecast || forecast.latestForecast || {};
   const latestOutcome = latest.eventOutcome || {};
   const change = forecast.predictionChange || {};
   const yes = probabilityOrNull(

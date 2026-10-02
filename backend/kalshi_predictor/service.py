@@ -39,6 +39,12 @@ from .settings import Settings
 
 EVENT_LOCK_VERSION = 14
 MICRO_GAP_THRESHOLD_PCT = 0.010
+STABLE_UPDATE_CONFIRMATIONS = 3
+STABLE_UPDATE_MIN_SECONDS = 25
+STABLE_UPDATE_MIN_MARGIN = 0.08
+STABLE_UPDATE_MIN_DELTA = 0.08
+STABLE_UPDATE_NEAR_STRIKE_PCT = 0.030
+DASHBOARD_PERFORMANCE_CACHE_SECONDS = 8
 LOGGER = logging.getLogger("kalshi_btc.predictor")
 
 
@@ -60,6 +66,9 @@ class PredictorService:
         self._background_prediction_refreshing = False
         self._background_outcome_refreshing = False
         self._background_history_refreshing = False
+        self._startup_maintenance_running = False
+        self._paper_ledger_refreshing = False
+        self._performance_refreshing: set[str] = set()
         self._background_lock = threading.Lock()
         self._backfill_lock = threading.Lock()
         self._outcome_lock = threading.Lock()
@@ -84,15 +93,21 @@ class PredictorService:
             "lastFeatureSyncAt": None,
             "lastFeatureSyncResult": None,
             "lastFeatureSyncError": "",
+            "startupMaintenanceStatus": "pending",
+            "startupMaintenanceAt": None,
             "lastError": "",
             "loopCount": 0,
         }
-        self._seed_resolved_outcomes_from_history()
-        self._sync_database_from_log()
-        self._repair_first_calls_from_locks()
-        self._retrain_learning_from_database()
         if self.settings.background_collector_enabled:
             self._start_background_collector()
+            self._schedule_startup_maintenance(delay_seconds=30)
+        else:
+            self._seed_resolved_outcomes_from_history()
+            self._sync_database_from_log()
+            self._repair_first_calls_from_locks()
+            self._retrain_learning_from_database()
+            self._background_state["startupMaintenanceStatus"] = "complete"
+            self._background_state["startupMaintenanceAt"] = int(time.time())
 
     def health(self) -> dict[str, Any]:
         return {
@@ -123,21 +138,75 @@ class PredictorService:
         page_size: int = 100,
         filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        clean_filters = filters or {}
+        cache_key = self._performance_cache_key(page, page_size, clean_filters)
+        if not refresh:
+            cached = self._cache.get(cache_key)
+            if cached and time.time() - cached["created"] < DASHBOARD_PERFORMANCE_CACHE_SECONDS:
+                payload = dict(cached["payload"])
+                payload["cache"] = "hit"
+                return payload
+            if cached:
+                self._schedule_performance_refresh(cache_key, page, page_size, clean_filters)
+                payload = dict(cached["payload"])
+                payload["cache"] = "stale-hit"
+                payload["backgroundRefresh"] = True
+                return payload
+
         if refresh:
             self._refresh_outcomes(max_checks=self.settings.outcome_check_limit)
-        else:
-            self._schedule_outcome_refresh()
-        self._sync_database_from_log()
-        self._repair_first_calls_from_locks()
-        rows = self.store.learning_rows(limit=20000)
+
+        response = self._build_performance_response(refresh, page, page_size, clean_filters)
+        if not refresh:
+            self._cache[cache_key] = {"created": time.time(), "payload": response}
+        return response
+
+    def _build_performance_response(
+        self,
+        refresh: bool,
+        page: int,
+        page_size: int,
+        filters: dict[str, Any],
+    ) -> dict[str, Any]:
+        if refresh or not self.settings.background_collector_enabled:
+            self._sync_database_from_log()
+            self._repair_first_calls_from_locks()
+
+        requested_horizon = self._dashboard_horizon_filter(filters)
+        if not refresh and self._can_use_fast_dashboard(filters, requested_horizon):
+            fast = self.store.dashboard_fast_performance(int(requested_horizon or 15), page=page, page_size=page_size)
+            model = self.learning.status()
+            for summary in [fast["summary"], fast["filteredSummary"], *fast["byHorizon"], *fast["filteredByHorizon"]]:
+                summary["trainedSamples"] = model.get("trainedSamples", 0)
+                summary["modelUpdatedAt"] = model.get("updatedAt")
+            return {
+                "summary": fast["summary"],
+                "byHorizon": fast["byHorizon"],
+                "filteredSummary": fast["filteredSummary"],
+                "filteredByHorizon": fast["filteredByHorizon"],
+                "byVolatility": [],
+                "filteredByVolatility": [],
+                "paperTrading": {},
+                "filteredPaperTrading": {},
+                "paperTradingByHorizon": [],
+                "activeFilters": filters,
+                "recent": [self.learning._display_row(row) for row in fast["rows"]],
+                "pagination": fast["pagination"],
+                "updatedAt": int(time.time()),
+                "cache": "local-fast",
+                "source": "sqlite-fast",
+                "paperLedger": self._cached_paper_ledger(blocking=False),
+                "background": self.background_status(),
+            }
+
+        rows = self.store.learning_rows(limit=3000, horizon_minutes=requested_horizon)
         if rows:
-            self.learning.retrain(rows[:5000])
             payload = self.learning.performance(
                 None,
                 rows=rows,
                 page=page,
                 page_size=page_size,
-                filters=filters or {},
+                filters=filters,
             )
             source = "sqlite"
         else:
@@ -145,16 +214,125 @@ class PredictorService:
                 None,
                 page=page,
                 page_size=page_size,
-                filters=filters or {},
+                filters=filters,
             )
             source = "prediction_log"
-        return {
+        response = {
             **payload,
             "cache": "miss" if refresh else "local",
             "source": source,
-            "paperLedger": self.store.paper_trade_ledger_summary(),
+            "paperLedger": self._cached_paper_ledger(),
             "background": self.background_status(),
         }
+        return response
+
+    def _schedule_performance_refresh(
+        self,
+        cache_key: str,
+        page: int,
+        page_size: int,
+        filters: dict[str, Any],
+    ) -> None:
+        with self._background_lock:
+            if cache_key in self._performance_refreshing:
+                return
+            self._performance_refreshing.add(cache_key)
+        thread = threading.Thread(
+            target=self._background_performance_refresh,
+            args=(cache_key, page, page_size, dict(filters)),
+            daemon=True,
+            name="kalshi-btc-dashboard-cache-refresh",
+        )
+        thread.start()
+
+    def _background_performance_refresh(
+        self,
+        cache_key: str,
+        page: int,
+        page_size: int,
+        filters: dict[str, Any],
+    ) -> None:
+        try:
+            response = self._build_performance_response(False, page, page_size, filters)
+            self._cache[cache_key] = {"created": time.time(), "payload": response}
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning(
+                "dashboard performance cache refresh failed",
+                extra={"event.action": "dashboard_performance_cache_refresh_failed", "error.type": type(exc).__name__},
+            )
+        finally:
+            with self._background_lock:
+                self._performance_refreshing.discard(cache_key)
+
+    @staticmethod
+    def _performance_cache_key(page: int, page_size: int, filters: dict[str, Any]) -> str:
+        try:
+            normalized_filters = json.dumps(filters or {}, sort_keys=True, separators=(",", ":"))
+        except TypeError:
+            normalized_filters = str(sorted((filters or {}).items()))
+        return f"performance:{int(page or 1)}:{int(page_size or 100)}:{normalized_filters}"
+
+    @staticmethod
+    def _dashboard_horizon_filter(filters: dict[str, Any]) -> int | None:
+        try:
+            value = int(str((filters or {}).get("horizon") or ""))
+        except (TypeError, ValueError):
+            return None
+        return value if value in (15, 60) else None
+
+    @staticmethod
+    def _can_use_fast_dashboard(filters: dict[str, Any], horizon: int | None) -> bool:
+        if horizon not in (15, 60):
+            return False
+        filters = filters or {}
+        simple_defaults = {
+            "volatility": "all",
+            "status": "all",
+            "call": "all",
+            "search": "",
+            "dateFromTs": "",
+            "dateToTs": "",
+            "timeFromMinutes": "",
+            "timeToMinutes": "",
+        }
+        return all(str(filters.get(key) or default) == default for key, default in simple_defaults.items())
+
+    def _cached_paper_ledger(self, blocking: bool = True) -> dict[str, Any]:
+        cached = self._cache.get("paper_trade_ledger")
+        if cached and time.time() - cached["created"] < 30:
+            return cached["payload"]
+        if not blocking:
+            self._schedule_paper_ledger_refresh()
+            return cached["payload"] if cached else {}
+        payload = self.store.paper_trade_ledger_summary()
+        self._cache["paper_trade_ledger"] = {"created": time.time(), "payload": payload}
+        return payload
+
+    def _schedule_paper_ledger_refresh(self) -> None:
+        with self._background_lock:
+            if self._paper_ledger_refreshing:
+                return
+            self._paper_ledger_refreshing = True
+        thread = threading.Thread(target=self._background_paper_ledger_refresh, daemon=True, name="kalshi-btc-paper-ledger-refresh")
+        thread.start()
+
+    def _background_paper_ledger_refresh(self) -> None:
+        try:
+            payload = self.store.paper_trade_ledger_summary()
+            self._cache["paper_trade_ledger"] = {"created": time.time(), "payload": payload}
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning(
+                "paper ledger cache refresh failed",
+                extra={"event.action": "paper_ledger_cache_refresh_failed", "error.type": type(exc).__name__},
+            )
+        finally:
+            with self._background_lock:
+                self._paper_ledger_refreshing = False
+
+    def _clear_performance_cache(self) -> None:
+        for key in [key for key in self._cache if key.startswith("performance:")]:
+            self._cache.pop(key, None)
+        self._cache.pop("paper_trade_ledger", None)
 
     def database(self) -> dict[str, Any]:
         self._sync_database_from_log()
@@ -209,7 +387,7 @@ class PredictorService:
                     "progress": {"phase": "complete", "updatedAt": int(time.time())},
                 })
             self._cache.pop("past_outcomes", None)
-            self._cache.pop("performance", None)
+            self._clear_performance_cache()
             LOGGER.info(
                 "historical backfill completed",
                 extra={
@@ -547,7 +725,7 @@ class PredictorService:
             if horizon and forecast_horizon != horizon:
                 continue
             outcome = forecast.get("eventOutcome") or {}
-            latest = forecast.get("latestForecast") or {}
+            latest = forecast.get("stableLatestForecast") or forecast.get("latestForecast") or {}
             bet = forecast.get("betSignal") or {}
             plan = bet.get("tradePlan") or {}
             contract = forecast.get("selectedContract") or forecast.get("contract") or {}
@@ -658,8 +836,10 @@ class PredictorService:
                     continue
                 event_outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
                 contract = forecast.get("selectedContract") or forecast.get("contract") or {}
-                latest = forecast.get("latestForecast") if isinstance(forecast.get("latestForecast"), dict) else {}
+                latest = forecast.get("stableLatestForecast") if isinstance(forecast.get("stableLatestForecast"), dict) else {}
+                raw_latest = forecast.get("latestForecast") if isinstance(forecast.get("latestForecast"), dict) else {}
                 change = forecast.get("predictionChange") if isinstance(forecast.get("predictionChange"), dict) else {}
+                stability = forecast.get("predictionUpdateStability") if isinstance(forecast.get("predictionUpdateStability"), dict) else {}
                 lock = forecast.get("predictionLock") if isinstance(forecast.get("predictionLock"), dict) else {}
                 pending = forecast.get("firstPredictionLock") if isinstance(forecast.get("firstPredictionLock"), dict) else {}
                 first_call_status = self._first_call_status(forecast)
@@ -691,6 +871,9 @@ class PredictorService:
                         "btc.first_call.yes_probability": first_call_yes,
                         "btc.updated_call.side": latest.get("predictedSide") or change.get("currentSide") or "",
                         "btc.updated_call.yes_probability": self._float(latest.get("yesProbability") or change.get("currentYesProbability")),
+                        "btc.raw_updated_call.side": raw_latest.get("predictedSide") or "",
+                        "btc.raw_updated_call.yes_probability": self._float(raw_latest.get("yesProbability")),
+                        "btc.updated_call.stability": stability.get("status") or "",
                         "btc.prediction.changed": bool(change.get("changed")),
                         "btc.prediction.delta_yes_probability": self._float(change.get("deltaYesProbability")),
                         "btc.prediction_lock.status": lock.get("status") or "",
@@ -761,12 +944,50 @@ class PredictorService:
         except Exception as exc:  # noqa: BLE001
             print(f"database historical seed failed: {exc}")
 
+    def _schedule_startup_maintenance(self, delay_seconds: int = 30) -> None:
+        with self._background_lock:
+            if self._startup_maintenance_running:
+                return
+            self._startup_maintenance_running = True
+            self._background_state["startupMaintenanceStatus"] = "queued"
+        thread = threading.Thread(
+            target=self._startup_maintenance,
+            args=(max(0, int(delay_seconds or 0)),),
+            daemon=True,
+            name="kalshi-btc-startup-maintenance",
+        )
+        thread.start()
+
+    def _startup_maintenance(self, delay_seconds: int) -> None:
+        try:
+            if delay_seconds:
+                self._background_stop.wait(delay_seconds)
+            if self._background_stop.is_set():
+                return
+            self._background_state["startupMaintenanceStatus"] = "running"
+            self._repair_first_calls_from_locks()
+            self._retrain_learning_from_database()
+            self._clear_performance_cache()
+            self._background_state["startupMaintenanceStatus"] = "complete"
+            self._background_state["startupMaintenanceAt"] = int(time.time())
+        except Exception as exc:  # noqa: BLE001
+            self._background_state["startupMaintenanceStatus"] = f"failed: {exc}"
+            self._background_state["lastError"] = str(exc)
+            LOGGER.warning(
+                "startup maintenance failed",
+                extra={"event.action": "startup_maintenance_failed", "error.type": type(exc).__name__},
+            )
+        finally:
+            with self._background_lock:
+                self._startup_maintenance_running = False
+
     def background_status(self) -> dict[str, Any]:
         return {
             **self._background_state,
             "predictionRefreshing": self._background_prediction_refreshing,
             "outcomeRefreshing": self._background_outcome_refreshing,
             "historyRefreshing": self._background_history_refreshing,
+            "startupMaintenanceRunning": self._startup_maintenance_running,
             "spotEverySeconds": self.settings.background_spot_seconds,
             "predictionEverySeconds": self.settings.background_prediction_seconds,
             "outcomeEverySeconds": self.settings.background_outcome_seconds,
@@ -788,8 +1009,8 @@ class PredictorService:
 
     def _background_collect_loop(self) -> None:
         last_spot = 0.0
-        last_prediction = 0.0
-        last_outcomes = 0.0
+        last_prediction = time.time()
+        last_outcomes = time.time()
         history_interval = max(300, self.settings.background_history_seconds)
         last_history = time.time() - history_interval + 60
         # Let the HTTP server finish binding before the first network-heavy sync.
@@ -880,7 +1101,7 @@ class PredictorService:
             }
             self._background_state["lastFeatureSyncError"] = ""
             self._cache.pop("past_outcomes", None)
-            self._cache.pop("performance", None)
+            self._clear_performance_cache()
             return result
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "error": str(exc), "updatedAt": int(time.time())}
@@ -946,7 +1167,7 @@ class PredictorService:
             status = self.learning.refresh(self.client, max_checks=max_checks)
             self._sync_database_from_log()
             status = self._retrain_learning_from_database()
-            self._cache.pop("performance", None)
+            self._clear_performance_cache()
             self._background_state["lastOutcomeSyncAt"] = int(time.time())
             return status
         finally:
@@ -1002,7 +1223,17 @@ class PredictorService:
                 changed = True
             if existing_is_valid:
                 first_forecast = existing["forecast"]
-                change = self._prediction_change(first_forecast, forecast)
+                raw_snapshot = self._forecast_snapshot(forecast)
+                stability = self._stable_prediction_update(existing, first_forecast, forecast, raw_snapshot)
+                stable_forecast = self._forecast_from_snapshot(forecast, stability["stableForecast"])
+                change = self._prediction_change(first_forecast, stable_forecast)
+                raw_change = self._prediction_change(first_forecast, forecast)
+                if stability.get("summary"):
+                    change["summary"] = (
+                        f"{change['summary']} {stability['summary']}"
+                        if change.get("changed")
+                        else stability["summary"]
+                    )
                 locked = self._locked_forecast_with_current_trade(first_forecast, forecast)
                 locked["predictionLock"] = {
                     "key": key,
@@ -1014,14 +1245,19 @@ class PredictorService:
                     "officialScoring": "first_prediction",
                 }
                 locked["predictionChange"] = change
-                locked["latestForecast"] = self._forecast_snapshot(forecast)
+                locked["rawPredictionChange"] = raw_change
+                locked["latestForecast"] = raw_snapshot
+                locked["stableLatestForecast"] = stability["stableForecast"]
+                locked["predictionUpdateStability"] = self._public_stability_state(stability)
                 locks[key] = {
                     "lockVersion": EVENT_LOCK_VERSION,
                     "lockedAt": existing.get("lockedAt") or now,
                     "updatedAt": now,
                     "closeTime": ((forecast.get("contract") or {}).get("closeTime") or ""),
                     "forecast": first_forecast,
-                    "latestForecast": self._forecast_snapshot(forecast),
+                    "latestForecast": raw_snapshot,
+                    "stableLatestForecast": stability["stableForecast"],
+                    "stableUpdate": self._stored_stability_state(stability),
                 }
                 changed = changed or change["changed"]
                 locked_forecasts.append(locked)
@@ -1089,6 +1325,13 @@ class PredictorService:
                 "closeTime": ((locked.get("contract") or {}).get("closeTime") or ""),
                 "forecast": locked,
                 "latestForecast": self._forecast_snapshot(locked),
+                "stableLatestForecast": self._forecast_snapshot(locked),
+                "stableUpdate": {
+                    "status": "stable",
+                    "candidate": None,
+                    "candidateCount": 0,
+                    "updatedAt": now,
+                },
             }
             locked_forecasts.append(locked)
             changed = True
@@ -1259,7 +1502,9 @@ class PredictorService:
 
     def _stabilize_first_forecast(self, forecast: dict[str, Any]) -> dict[str, Any]:
         horizon = int(forecast.get("horizonMinutes") or 0)
-        wait_seconds = max(0, int(self.settings.first_prediction_stabilize_seconds or 0))
+        plan = self._first_prediction_stabilization_plan(forecast)
+        wait_seconds = int(plan.get("targetSeconds") or 0)
+        max_wait_seconds = int(plan.get("maxSeconds") or wait_seconds)
         if horizon > 15 or wait_seconds <= 0:
             return forecast
         seconds_since_event_open = self._seconds_since_event_open(forecast)
@@ -1274,11 +1519,12 @@ class PredictorService:
                 "seconds": 0,
             }
             return locked
-        wait_seconds = min(wait_seconds, max(0, int(remaining_first_call_window)))
+        max_wait_seconds = min(max_wait_seconds, max(0, int(remaining_first_call_window)))
+        wait_seconds = min(wait_seconds, max_wait_seconds)
         contract = forecast.get("contract") or {}
         close_ts = self._parse_ts(contract.get("closeTime"))
         now = time.time()
-        if close_ts and close_ts - now < max(90, wait_seconds + 30):
+        if close_ts and close_ts - now < max(90, min(max_wait_seconds, wait_seconds) + 30):
             locked = dict(forecast)
             locked["firstPredictionStabilization"] = {
                 "enabled": True,
@@ -1290,12 +1536,24 @@ class PredictorService:
             return locked
         interval = max(5, int(self.settings.first_prediction_sample_seconds or 15))
         min_samples = max(1, int(self.settings.first_prediction_min_samples or 3))
-        max_samples = max(min_samples, int(wait_seconds / interval) + 1)
         started = time.time()
         samples = [forecast]
-        while len(samples) < max_samples:
+        stability = self._first_prediction_sample_stability([
+            float((forecast.get("eventOutcome") or {}).get("yesProbability", forecast.get("yesProbability", 0.5)) or 0.5)
+        ])
+        while True:
             elapsed = time.time() - started
-            if elapsed + interval > wait_seconds + 1:
+            yes_values = [
+                float((sample.get("eventOutcome") or {}).get("yesProbability", sample.get("yesProbability", 0.5)) or 0.5)
+                for sample in samples
+            ]
+            stability = self._first_prediction_sample_stability(yes_values)
+            target_reached = elapsed >= wait_seconds and len(samples) >= min_samples
+            if target_reached and stability.get("stable"):
+                break
+            if elapsed >= max_wait_seconds:
+                break
+            if elapsed + interval > max_wait_seconds + 1:
                 break
             if close_ts and close_ts - time.time() < 90:
                 break
@@ -1317,11 +1575,104 @@ class PredictorService:
             "sampleCount": len(samples),
             "seconds": round(time.time() - started, 1),
             "method": "median-of-sampled-window",
+            "plan": plan,
+            "stability": stability,
             "yesMin": min(yes_values),
             "yesMax": max(yes_values),
             "yesMedian": median_yes,
         }
         return locked
+
+    def _first_prediction_stabilization_plan(self, forecast: dict[str, Any]) -> dict[str, Any]:
+        horizon = int(forecast.get("horizonMinutes") or 0)
+        base = max(5, int(getattr(self.settings, "first_prediction_stabilize_seconds", 30) or 30))
+        max_start = self._first_call_max_start_seconds()
+        if horizon > 15:
+            return {"targetSeconds": 0, "maxSeconds": 0, "reasons": ["not_15m"]}
+        seconds_since_event_open = self._seconds_since_event_open(forecast)
+        remaining = max(0, int(max_start - seconds_since_event_open))
+        outcome = forecast.get("eventOutcome") if isinstance(forecast.get("eventOutcome"), dict) else {}
+        yes = self._float(outcome.get("yesProbability")) or self._float(forecast.get("yesProbability")) or 0.5
+        margin = abs(float(yes) - 0.5)
+        distance_pct = abs(self._first_call_price_distance_pct(forecast))
+        confidence = str(outcome.get("confidence") or forecast.get("confidenceLabel") or "").lower()
+        volatility = str(
+            forecast.get("volatilityRegime")
+            or outcome.get("volatilityRegime")
+            or ((forecast.get("volatilityProfile") or {}).get("regime") if isinstance(forecast.get("volatilityProfile"), dict) else "")
+            or ""
+        ).lower()
+        anomaly = forecast.get("anomalyGuard") if isinstance(forecast.get("anomalyGuard"), dict) else {}
+        reasons: list[str] = []
+        target = base
+        if margin >= 0.18 and distance_pct >= 0.12 and confidence != "low" and volatility != "high":
+            reasons.append("strong_margin_and_distance")
+        elif margin >= 0.12 and distance_pct >= 0.08 and confidence != "low":
+            target = max(target, 60)
+            reasons.append("moderate_signal")
+        else:
+            target = max(target, 120)
+            reasons.append("ambiguous_signal")
+        if distance_pct < MICRO_GAP_THRESHOLD_PCT:
+            target = max(target, 240)
+            reasons.append("micro_gap_near_strike")
+        elif distance_pct < 0.05:
+            target = max(target, 180)
+            reasons.append("near_strike")
+        if margin < 0.06:
+            target = max(target, 240)
+            reasons.append("low_probability_margin")
+        if confidence == "low":
+            target = max(target, 180)
+            reasons.append("low_confidence")
+        if volatility == "high":
+            target = max(target, 180)
+            reasons.append("high_volatility")
+        if anomaly.get("detected"):
+            target = max(target, 240)
+            reasons.append("short_window_anomaly")
+        target = min(max_start, target)
+        return {
+            "targetSeconds": max(0, min(int(target), remaining)),
+            "maxSeconds": max(0, min(max_start, remaining)),
+            "baseSeconds": base,
+            "maxStartSeconds": max_start,
+            "secondsSinceEventOpen": round(seconds_since_event_open, 1),
+            "priceDistancePct": round(distance_pct, 4),
+            "probabilityMargin": round(margin, 4),
+            "confidence": confidence or "unknown",
+            "volatilityRegime": volatility or "unknown",
+            "reasons": reasons,
+        }
+
+    @staticmethod
+    def _first_prediction_sample_stability(yes_values: list[float]) -> dict[str, Any]:
+        clean = [max(0.0, min(1.0, float(value))) for value in yes_values if value is not None]
+        if not clean:
+            return {"stable": False, "reason": "no_samples", "sampleCount": 0}
+        yes_min = min(clean)
+        yes_max = max(clean)
+        span = yes_max - yes_min
+        median = sorted(clean)[len(clean) // 2]
+        crosses_side = yes_min < 0.5 < yes_max
+        median_margin = abs(median - 0.5)
+        stable = not crosses_side and span <= 0.10 and median_margin >= 0.04
+        reasons = []
+        if crosses_side:
+            reasons.append("samples_cross_yes_no_boundary")
+        if span > 0.10:
+            reasons.append("sample_range_too_wide")
+        if median_margin < 0.04:
+            reasons.append("median_too_close_to_50_50")
+        return {
+            "stable": stable,
+            "reason": "stable" if stable else ", ".join(reasons) or "insufficient_margin",
+            "sampleCount": len(clean),
+            "yesMin": round(yes_min, 4),
+            "yesMax": round(yes_max, 4),
+            "yesMedian": round(median, 4),
+            "yesRange": round(span, 4),
+        }
 
     def _resample_first_forecast(self, forecast: dict[str, Any]) -> dict[str, Any] | None:
         try:
@@ -1353,6 +1704,152 @@ class PredictorService:
         except Exception as exc:  # noqa: BLE001
             print(f"first prediction stabilization sample failed: {exc}")
             return None
+
+    def _stable_prediction_update(
+        self,
+        existing: dict[str, Any],
+        first_forecast: dict[str, Any],
+        current_forecast: dict[str, Any],
+        raw_snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        first_snapshot = self._forecast_snapshot(first_forecast)
+        stable_snapshot = existing.get("stableLatestForecast") if isinstance(existing.get("stableLatestForecast"), dict) else None
+        if not stable_snapshot:
+            stable_snapshot = first_snapshot
+        stored_state = existing.get("stableUpdate") if isinstance(existing.get("stableUpdate"), dict) else {}
+        previous_candidate = stored_state.get("candidate") if isinstance(stored_state.get("candidate"), dict) else None
+
+        stable_yes = self._float(stable_snapshot.get("yesProbability"))
+        if stable_yes is None:
+            stable_yes = self._float(first_snapshot.get("yesProbability")) or 0.5
+        raw_yes = self._float(raw_snapshot.get("yesProbability"))
+        if raw_yes is None:
+            raw_yes = stable_yes
+        stable_side = str(stable_snapshot.get("predictedSide") or ("YES" if stable_yes >= 0.5 else "NO"))
+        raw_side = str(raw_snapshot.get("predictedSide") or ("YES" if raw_yes >= 0.5 else "NO"))
+        margin = abs(raw_yes - 0.5)
+        delta = abs(raw_yes - stable_yes)
+        horizon = int(current_forecast.get("horizonMinutes") or first_forecast.get("horizonMinutes") or 0)
+        distance_pct = abs(self._first_call_price_distance_pct(current_forecast))
+        raw_label = f"raw live {raw_side} {self._fmt_pct(raw_yes)}"
+        stable_label = f"stable updated call remains {stable_side} {self._fmt_pct(stable_yes)}"
+
+        if raw_side == stable_side:
+            stable_snapshot = raw_snapshot
+            return {
+                "status": "stable",
+                "stableForecast": stable_snapshot,
+                "rawForecast": raw_snapshot,
+                "candidate": None,
+                "candidateCount": 0,
+                "candidateFirstSeenAt": None,
+                "confirmed": False,
+                "summary": f"{stable_label}; {raw_label} agrees.",
+                "updatedAt": now,
+            }
+
+        blockers: list[str] = []
+        if margin < STABLE_UPDATE_MIN_MARGIN:
+            blockers.append(f"raw side is only {margin * 100:.1f}% from 50/50")
+        if delta < STABLE_UPDATE_MIN_DELTA:
+            blockers.append(f"move from stable call is only {delta * 100:.1f}%")
+        if horizon <= 15 and distance_pct < STABLE_UPDATE_NEAR_STRIKE_PCT and margin < 0.16:
+            blockers.append("BTC is too close to the target for a reliable live flip")
+        if blockers:
+            return {
+                "status": "noise_ignored",
+                "stableForecast": stable_snapshot,
+                "rawForecast": raw_snapshot,
+                "candidate": None,
+                "candidateCount": 0,
+                "candidateFirstSeenAt": None,
+                "confirmed": False,
+                "summary": f"{stable_label}. Ignoring {raw_label}: {'; '.join(blockers)}.",
+                "updatedAt": now,
+            }
+
+        if previous_candidate and previous_candidate.get("predictedSide") == raw_side:
+            candidate_count = int(stored_state.get("candidateCount") or 0) + 1
+            first_seen_at = int(stored_state.get("candidateFirstSeenAt") or now)
+        else:
+            candidate_count = 1
+            first_seen_at = now
+        held_seconds = max(0, now - first_seen_at)
+        confirmed = candidate_count >= STABLE_UPDATE_CONFIRMATIONS and held_seconds >= STABLE_UPDATE_MIN_SECONDS
+        if confirmed:
+            return {
+                "status": "confirmed_change",
+                "stableForecast": raw_snapshot,
+                "rawForecast": raw_snapshot,
+                "candidate": None,
+                "candidateCount": 0,
+                "candidateFirstSeenAt": None,
+                "confirmed": True,
+                "summary": (
+                    f"Confirmed stable update to {raw_side} {self._fmt_pct(raw_yes)} after "
+                    f"{candidate_count} refreshes over {held_seconds}s."
+                ),
+                "updatedAt": now,
+            }
+        return {
+            "status": "watching",
+            "stableForecast": stable_snapshot,
+            "rawForecast": raw_snapshot,
+            "candidate": raw_snapshot,
+            "candidateCount": candidate_count,
+            "candidateFirstSeenAt": first_seen_at,
+            "confirmed": False,
+            "summary": (
+                f"{stable_label}. Watching {raw_label}; needs "
+                f"{STABLE_UPDATE_CONFIRMATIONS} matching refreshes and {STABLE_UPDATE_MIN_SECONDS}s before it becomes the updated call "
+                f"({candidate_count}/{STABLE_UPDATE_CONFIRMATIONS}, {held_seconds}s)."
+            ),
+            "updatedAt": now,
+        }
+
+    def _forecast_from_snapshot(self, forecast: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+        next_forecast = dict(forecast)
+        yes = self._float(snapshot.get("yesProbability"))
+        if yes is None:
+            yes = self._float(forecast.get("yesProbability")) or 0.5
+        yes = self._clamp(yes, 0.01, 0.99)
+        outcome = dict(next_forecast.get("eventOutcome") or {})
+        outcome.update(self._event_outcome_from_yes(yes))
+        next_forecast.update({
+            "eventOutcome": outcome,
+            "yesProbability": yes,
+            "noProbability": 1.0 - yes,
+            "predictedYes": yes,
+            "currentYes": yes,
+            "direction": "up" if yes >= 0.56 else "down" if yes <= 0.44 else "flat",
+        })
+        return next_forecast
+
+    @staticmethod
+    def _stored_stability_state(stability: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": stability.get("status"),
+            "candidate": stability.get("candidate"),
+            "candidateCount": stability.get("candidateCount", 0),
+            "candidateFirstSeenAt": stability.get("candidateFirstSeenAt"),
+            "updatedAt": stability.get("updatedAt"),
+        }
+
+    @staticmethod
+    def _public_stability_state(stability: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": stability.get("status"),
+            "confirmed": bool(stability.get("confirmed")),
+            "candidateCount": stability.get("candidateCount", 0),
+            "candidateFirstSeenAt": stability.get("candidateFirstSeenAt"),
+            "updatedAt": stability.get("updatedAt"),
+            "summary": stability.get("summary"),
+            "rawForecast": stability.get("rawForecast"),
+            "stableForecast": stability.get("stableForecast"),
+            "requiredConfirmations": STABLE_UPDATE_CONFIRMATIONS,
+            "requiredSeconds": STABLE_UPDATE_MIN_SECONDS,
+        }
 
     def _forecast_snapshot(self, forecast: dict[str, Any]) -> dict[str, Any]:
         outcome = forecast.get("eventOutcome") or {}

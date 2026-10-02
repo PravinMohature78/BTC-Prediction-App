@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import mimetypes
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,12 @@ SETTINGS = load_settings()
 configure_logging(SETTINGS)
 LOGGER = logging.getLogger("kalshi_btc.server")
 SERVICE = PredictorService(SETTINGS)
+SERVER_STARTED_AT = time.time()
+METRICS_CACHE_SECONDS = 30
+METRICS_STARTUP_GRACE_SECONDS = 45
+_METRICS_CACHE: dict[str, object] = {"created": 0.0, "payload": ""}
+_METRICS_REFRESHING = False
+_METRICS_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,12 +47,7 @@ class Handler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/health":
                     self._json(SERVICE.health())
                 elif parsed.path == "/metrics":
-                    self._text(collect_metrics(
-                        SETTINGS.database_path,
-                        cache_dir=str(SETTINGS.cache_dir),
-                        event_fee_dollars=SETTINGS.event_fee_dollars,
-                        background=SERVICE.background_status(),
-                    ))
+                    self._text(self._metrics_payload())
                 elif parsed.path == "/api/markets":
                     self._json(SERVICE.markets())
                 elif parsed.path == "/api/predict":
@@ -110,6 +112,54 @@ class Handler(BaseHTTPRequestHandler):
                 "client.address": self.address_string(),
             },
         )
+
+    def _metrics_payload(self) -> str:
+        global _METRICS_REFRESHING
+        now = time.time()
+        cached_payload = str(_METRICS_CACHE.get("payload") or "")
+        cached_at = float(_METRICS_CACHE.get("created") or 0.0)
+        if cached_payload and now - cached_at < METRICS_CACHE_SECONDS:
+            return cached_payload
+        if not cached_payload and now - SERVER_STARTED_AT < METRICS_STARTUP_GRACE_SECONDS:
+            return self._startup_metrics_payload()
+        if cached_payload:
+            with _METRICS_LOCK:
+                if not _METRICS_REFRESHING:
+                    _METRICS_REFRESHING = True
+                    thread = threading.Thread(target=self._refresh_metrics_cache, daemon=True, name="kalshi-btc-metrics-refresh")
+                    thread.start()
+            return cached_payload
+        return self._refresh_metrics_cache()
+
+    @staticmethod
+    def _startup_metrics_payload() -> str:
+        status = SERVICE.background_status()
+        lines = [
+            "# HELP btc_app_starting App is inside startup grace period; heavy metrics scrape deferred.",
+            "# TYPE btc_app_starting gauge",
+            "btc_app_starting 1",
+            "# HELP btc_background_running Background collector running state.",
+            "# TYPE btc_background_running gauge",
+            f"btc_background_running {1 if status.get('running') else 0}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _refresh_metrics_cache() -> str:
+        global _METRICS_REFRESHING
+        try:
+            payload = collect_metrics(
+                SETTINGS.database_path,
+                cache_dir=str(SETTINGS.cache_dir),
+                event_fee_dollars=SETTINGS.event_fee_dollars,
+                background=SERVICE.background_status(),
+            )
+            _METRICS_CACHE["created"] = time.time()
+            _METRICS_CACHE["payload"] = payload
+            return payload
+        finally:
+            with _METRICS_LOCK:
+                _METRICS_REFRESHING = False
 
     def _authorized(self) -> bool:
         if not SETTINGS.access_password:

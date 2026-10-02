@@ -136,11 +136,17 @@ class TenDayStore:
             ).fetchall()
         return [float(row["yes_probability"]) for row in rows if self._float(row["yes_probability"]) is not None]
 
-    def learning_rows(self, limit: int = 5000) -> list[dict[str, Any]]:
+    def learning_rows(self, limit: int = 5000, horizon_minutes: int | None = None) -> list[dict[str, Any]]:
         max_rows = max(100, min(20000, int(limit or 5000)))
+        horizon = self._int(horizon_minutes)
+        horizon_clause = "AND fp.horizon_minutes = ?" if horizon in (15, 60) else ""
+        params: list[Any] = []
+        if horizon_clause:
+            params.append(int(horizon or 0))
+        params.append(max_rows)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     fp.id, fp.ticker, fp.event_ticker, fp.horizon_minutes,
                     fp.first_generated_at, fp.updated_at, fp.close_time, fp.strike,
@@ -157,12 +163,188 @@ class TenDayStore:
                 LEFT JOIN resolved_outcomes ro ON ro.ticker = fp.ticker
                 WHERE fp.yes_probability IS NOT NULL
                   AND NOT (fp.horizon_minutes <= 15 AND fp.locked_at IS NULL)
+                  {horizon_clause}
                 ORDER BY fp.first_generated_at DESC
                 LIMIT ?
                 """,
-                (max_rows,),
+                tuple(params),
             ).fetchall()
         return [self._forecast_prediction_row(row) for row in rows]
+
+    def dashboard_fast_performance(
+        self,
+        horizon_minutes: int,
+        page: int = 1,
+        page_size: int = 100,
+    ) -> dict[str, Any]:
+        horizon = int(horizon_minutes)
+        page_size = max(1, min(500, int(page_size or 100)))
+        page = max(1, int(page or 1))
+        offset = (page - 1) * page_size
+        with self._lock, self._connect() as conn:
+            grouped = conn.execute(
+                """
+                SELECT
+                    horizon_minutes,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN actual IN (0, 1) THEN 1 ELSE 0 END) AS resolved,
+                    SUM(CASE WHEN actual NOT IN (0, 1) OR actual IS NULL THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE
+                        WHEN actual IN (0, 1)
+                         AND ((yes_probability >= 0.5 AND actual = 1) OR (yes_probability < 0.5 AND actual = 0))
+                        THEN 1 ELSE 0 END) AS correct,
+                    AVG(CASE
+                        WHEN actual IN (0, 1)
+                        THEN (yes_probability - actual) * (yes_probability - actual)
+                        ELSE NULL END) AS brier,
+                    SUM(CASE WHEN actual IN (0, 1) AND bet_action = 'BET' THEN 1 ELSE 0 END) AS bet_resolved,
+                    SUM(CASE
+                        WHEN actual IN (0, 1)
+                         AND bet_action = 'BET'
+                         AND ((bet_side = 'YES' AND actual = 1) OR (bet_side = 'NO' AND actual = 0))
+                        THEN 1 ELSE 0 END) AS bet_correct
+                FROM (
+                    SELECT
+                        fp.horizon_minutes,
+                        fp.yes_probability,
+                        fp.bet_action,
+                        fp.bet_side,
+                        COALESCE(fp.actual, ro.actual) AS actual
+                    FROM forecast_predictions fp
+                    LEFT JOIN resolved_outcomes ro ON ro.ticker = fp.ticker
+                    WHERE fp.yes_probability IS NOT NULL
+                      AND NOT (fp.horizon_minutes <= 15 AND fp.locked_at IS NULL)
+                )
+                GROUP BY horizon_minutes
+                """
+            ).fetchall()
+            detail_count = min(page_size, 25)
+            page_sql = """
+                SELECT
+                    fp.id, fp.ticker, fp.event_ticker, fp.horizon_minutes,
+                    fp.first_generated_at, fp.updated_at, fp.close_time, fp.strike,
+                    fp.strike_label, fp.btc_usd, fp.model_mode, fp.raw_yes_probability,
+                    fp.yes_probability, fp.no_probability, fp.predicted_side,
+                    fp.bet_action, fp.bet_side, fp.bet_edge, fp.bet_ask, fp.bet_fair,
+                    fp.locked_at, {payload_expr} AS payload_json,
+                    COALESCE(fp.actual, ro.actual) AS actual,
+                    COALESCE(fp.actual_label, ro.actual_label) AS actual_label,
+                    COALESCE(fp.resolved_at, ro.resolved_at) AS resolved_at,
+                    COALESCE(NULLIF(fp.kalshi_status, ''), ro.kalshi_status) AS kalshi_status,
+                    COALESCE(NULLIF(fp.kalshi_result, ''), ro.kalshi_result) AS kalshi_result
+                FROM forecast_predictions fp
+                LEFT JOIN resolved_outcomes ro ON ro.ticker = fp.ticker
+                WHERE fp.yes_probability IS NOT NULL
+                  AND NOT (fp.horizon_minutes <= 15 AND fp.locked_at IS NULL)
+                  AND fp.horizon_minutes = ?
+                ORDER BY fp.first_generated_at DESC
+                LIMIT ? OFFSET ?
+                """
+            detailed_rows = conn.execute(
+                page_sql.format(payload_expr="fp.payload_json"),
+                (horizon, detail_count, offset),
+            ).fetchall() if detail_count else []
+            remaining_count = max(0, page_size - detail_count)
+            lean_rows = conn.execute(
+                page_sql.format(payload_expr="NULL"),
+                (horizon, remaining_count, offset + detail_count),
+            ).fetchall() if remaining_count else []
+            page_rows = [*detailed_rows, *lean_rows]
+        summaries = {int(row["horizon_minutes"] or 0): self._dashboard_summary_from_row(row) for row in grouped}
+        selected = summaries.get(horizon, self._empty_dashboard_summary(horizon))
+        total_rows = int(selected.get("total") or 0)
+        total_pages = max(1, math.ceil(total_rows / page_size))
+        page = max(1, min(page, total_pages))
+        start = (page - 1) * page_size
+        end = start + page_size
+        return {
+            "summary": self._merge_dashboard_summaries(summaries),
+            "byHorizon": [
+                summaries.get(15, self._empty_dashboard_summary(15)),
+                summaries.get(60, self._empty_dashboard_summary(60)),
+            ],
+            "filteredSummary": selected,
+            "filteredByHorizon": [
+                selected if horizon == 15 else self._empty_dashboard_summary(15),
+                selected if horizon == 60 else self._empty_dashboard_summary(60),
+            ],
+            "rows": [self._forecast_prediction_row(row) for row in page_rows],
+            "pagination": {
+                "page": page,
+                "pageSize": page_size,
+                "totalRows": total_rows,
+                "totalPages": total_pages,
+                "start": start + 1 if total_rows else 0,
+                "end": min(end, total_rows),
+                "sourceRows": total_rows,
+            },
+        }
+
+    @staticmethod
+    def _dashboard_summary_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        total = int(row["total"] or 0)
+        resolved = int(row["resolved"] or 0)
+        correct = int(row["correct"] or 0)
+        bet_resolved = int(row["bet_resolved"] or 0)
+        bet_correct = int(row["bet_correct"] or 0)
+        brier = row["brier"]
+        return {
+            "horizonMinutes": int(row["horizon_minutes"] or 0),
+            "total": total,
+            "resolved": resolved,
+            "pending": int(row["pending"] or max(0, total - resolved)),
+            "correct": correct,
+            "hitRate": (correct / resolved) if resolved else None,
+            "brierScore": round(float(brier), 4) if brier is not None else None,
+            "betResolved": bet_resolved,
+            "betCorrect": bet_correct,
+            "betHitRate": (bet_correct / bet_resolved) if bet_resolved else None,
+        }
+
+    @staticmethod
+    def _empty_dashboard_summary(horizon: int | None = None) -> dict[str, Any]:
+        payload = {
+            "total": 0,
+            "resolved": 0,
+            "pending": 0,
+            "correct": 0,
+            "hitRate": None,
+            "brierScore": None,
+            "betResolved": 0,
+            "betCorrect": 0,
+            "betHitRate": None,
+        }
+        if horizon is not None:
+            payload["horizonMinutes"] = int(horizon)
+        return payload
+
+    @classmethod
+    def _merge_dashboard_summaries(cls, summaries: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        rows = list(summaries.values())
+        if not rows:
+            return cls._empty_dashboard_summary()
+        total = sum(int(row.get("total") or 0) for row in rows)
+        resolved = sum(int(row.get("resolved") or 0) for row in rows)
+        pending = sum(int(row.get("pending") or 0) for row in rows)
+        correct = sum(int(row.get("correct") or 0) for row in rows)
+        bet_resolved = sum(int(row.get("betResolved") or 0) for row in rows)
+        bet_correct = sum(int(row.get("betCorrect") or 0) for row in rows)
+        weighted_brier = sum(
+            float(row.get("brierScore") or 0.0) * int(row.get("resolved") or 0)
+            for row in rows
+            if row.get("brierScore") is not None
+        )
+        return {
+            "total": total,
+            "resolved": resolved,
+            "pending": pending,
+            "correct": correct,
+            "hitRate": (correct / resolved) if resolved else None,
+            "brierScore": round(weighted_brier / resolved, 4) if resolved else None,
+            "betResolved": bet_resolved,
+            "betCorrect": bet_correct,
+            "betHitRate": (bet_correct / bet_resolved) if bet_resolved else None,
+        }
 
     def historical_btc_candles(self, start_ts: int, end_ts: int) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -1330,6 +1512,7 @@ class TenDayStore:
                 CREATE INDEX IF NOT EXISTS idx_historical_btc_candles_ts ON historical_btc_candles(ts);
                 CREATE INDEX IF NOT EXISTS idx_forecast_generated ON forecast_predictions(first_generated_at);
                 CREATE INDEX IF NOT EXISTS idx_forecast_event ON forecast_predictions(event_ticker, horizon_minutes);
+                CREATE INDEX IF NOT EXISTS idx_forecast_horizon_generated ON forecast_predictions(horizon_minutes, first_generated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_contract_quotes_ts ON contract_quotes(ts);
                 CREATE INDEX IF NOT EXISTS idx_contract_quotes_ticker ON contract_quotes(ticker);
                 CREATE INDEX IF NOT EXISTS idx_paper_trades_generated ON paper_trades(generated_at);
@@ -1483,7 +1666,14 @@ class TenDayStore:
         payload = self._loads(row["payload_json"])
         if not isinstance(payload, dict):
             payload = {}
-        latest = payload.get("latestForecast") if isinstance(payload.get("latestForecast"), dict) else {}
+        latest = (
+            payload.get("stableLatestForecast")
+            if isinstance(payload.get("stableLatestForecast"), dict)
+            else payload.get("latestForecast")
+            if isinstance(payload.get("latestForecast"), dict)
+            else {}
+        )
+        raw_latest = payload.get("latestForecast") if isinstance(payload.get("latestForecast"), dict) else {}
         latest_outcome = latest.get("eventOutcome") if isinstance(latest.get("eventOutcome"), dict) else {}
         change = payload.get("predictionChange") if isinstance(payload.get("predictionChange"), dict) else {}
         if not change and isinstance(payload.get("lastPredictionChange"), dict):
@@ -1532,6 +1722,9 @@ class TenDayStore:
                 or change.get("currentSide")
                 or ""
             ),
+            "rawUpdatedYesProbability": self._float(raw_latest.get("yesProbability")),
+            "rawUpdatedPredictedSide": raw_latest.get("predictedSide") or "",
+            "predictionUpdateStability": payload.get("predictionUpdateStability") if isinstance(payload.get("predictionUpdateStability"), dict) else {},
             "betAction": row["bet_action"] or "",
             "betSide": row["bet_side"] or "",
             "betDecisionLabel": bet.get("decisionLabel") or "",

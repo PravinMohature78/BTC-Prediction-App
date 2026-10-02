@@ -101,7 +101,13 @@ class OnlineCalibrator:
                 yes = self._safe_float(forecast.get("yesProbability"), raw_yes) or raw_yes
             predicted_side = outcome.get("predictedSide") or ("YES" if yes >= 0.5 else "NO")
             change = forecast.get("predictionChange") or {}
-            latest_forecast = forecast.get("latestForecast") if isinstance(forecast.get("latestForecast"), dict) else {}
+            latest_forecast = (
+                forecast.get("stableLatestForecast")
+                if isinstance(forecast.get("stableLatestForecast"), dict)
+                else forecast.get("latestForecast")
+                if isinstance(forecast.get("latestForecast"), dict)
+                else {}
+            )
             latest_outcome = latest_forecast.get("eventOutcome") if isinstance(latest_forecast.get("eventOutcome"), dict) else {}
             updated_yes = self._safe_float(latest_outcome.get("yesProbability"), None)
             if updated_yes is None:

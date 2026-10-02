@@ -1,5 +1,7 @@
+import time
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.kalshi_predictor.external_signals import fetch_trade_flow_imbalance
@@ -105,6 +107,47 @@ class SignalFeatureTests(unittest.TestCase):
             (True, "forced_final_window"),
         )
 
+    def test_first_prediction_plan_keeps_strong_signal_fast(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service.settings = SimpleNamespace(first_prediction_stabilize_seconds=30, first_prediction_max_start_seconds=300)
+        service._seconds_since_event_open = lambda forecast: 20
+        forecast = {
+            "horizonMinutes": 15,
+            "yesProbability": 0.74,
+            "contractPricing": {"priceDistancePct": 0.18},
+            "eventOutcome": {"yesProbability": 0.74, "confidence": "high"},
+            "volatilityRegime": "quiet",
+        }
+
+        plan = service._first_prediction_stabilization_plan(forecast)
+
+        self.assertEqual(plan["targetSeconds"], 30)
+        self.assertIn("strong_margin_and_distance", plan["reasons"])
+
+    def test_first_prediction_plan_waits_for_near_strike_low_confidence(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        service.settings = SimpleNamespace(first_prediction_stabilize_seconds=30, first_prediction_max_start_seconds=300)
+        service._seconds_since_event_open = lambda forecast: 35
+        forecast = {
+            "horizonMinutes": 15,
+            "yesProbability": 0.52,
+            "contractPricing": {"priceDistancePct": 0.006},
+            "eventOutcome": {"yesProbability": 0.52, "confidence": "low"},
+            "volatilityRegime": "high",
+        }
+
+        plan = service._first_prediction_stabilization_plan(forecast)
+
+        self.assertGreaterEqual(plan["targetSeconds"], 240)
+        self.assertIn("micro_gap_near_strike", plan["reasons"])
+        self.assertIn("low_confidence", plan["reasons"])
+
+    def test_first_prediction_sample_stability_rejects_side_crossing(self) -> None:
+        stability = PredictorService._first_prediction_sample_stability([0.57, 0.54, 0.48, 0.55])
+
+        self.assertFalse(stability["stable"])
+        self.assertIn("samples_cross_yes_no_boundary", stability["reason"])
+
     def test_cached_late_15m_lock_is_invalidated(self) -> None:
         service = PredictorService.__new__(PredictorService)
         close_time = datetime.fromtimestamp(1_786_000_900, timezone.utc).isoformat()
@@ -125,6 +168,56 @@ class SignalFeatureTests(unittest.TestCase):
 
         self.assertTrue(service._existing_lock_missed_first_call_window(late_lock, forecast))
         self.assertFalse(service._existing_lock_missed_first_call_window(early_lock, forecast))
+
+    def test_stable_updated_call_requires_repeated_confirmation(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        first = self.forecast_for_stability(0.54)
+        current = self.forecast_for_stability(0.36)
+        existing = {
+            "stableLatestForecast": service._forecast_snapshot(first),
+            "stableUpdate": {},
+        }
+
+        stability = service._stable_prediction_update(existing, first, current, service._forecast_snapshot(current))
+
+        self.assertEqual(stability["status"], "watching")
+        self.assertEqual(stability["stableForecast"]["predictedSide"], "YES")
+        self.assertEqual(stability["rawForecast"]["predictedSide"], "NO")
+        self.assertEqual(stability["candidateCount"], 1)
+
+    def test_stable_updated_call_confirms_after_repeated_refreshes(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        first = self.forecast_for_stability(0.54)
+        current = self.forecast_for_stability(0.36)
+        raw = service._forecast_snapshot(current)
+        existing = {
+            "stableLatestForecast": service._forecast_snapshot(first),
+            "stableUpdate": {
+                "candidate": raw,
+                "candidateCount": 2,
+                "candidateFirstSeenAt": int(time.time()) - 35,
+            },
+        }
+
+        stability = service._stable_prediction_update(existing, first, current, raw)
+
+        self.assertEqual(stability["status"], "confirmed_change")
+        self.assertEqual(stability["stableForecast"]["predictedSide"], "NO")
+        self.assertTrue(stability["confirmed"])
+
+    def test_stable_updated_call_ignores_near_strike_noise(self) -> None:
+        service = PredictorService.__new__(PredictorService)
+        first = self.forecast_for_stability(0.54, price_distance_pct=0.01)
+        current = self.forecast_for_stability(0.35, price_distance_pct=0.01)
+        existing = {
+            "stableLatestForecast": service._forecast_snapshot(first),
+            "stableUpdate": {},
+        }
+
+        stability = service._stable_prediction_update(existing, first, current, service._forecast_snapshot(current))
+
+        self.assertEqual(stability["status"], "noise_ignored")
+        self.assertEqual(stability["stableForecast"]["predictedSide"], "YES")
 
     def test_signal_agreement_blocks_split_and_allows_consensus(self) -> None:
         service = PredictorService.__new__(PredictorService)
@@ -259,6 +352,34 @@ class SignalFeatureTests(unittest.TestCase):
             "contractPricing": {"minutesToClose": 12, "volatilityRegime": "quiet"},
             "historicalBackfillPrior": {"available": True, "samples": 100},
             "anomalyGuard": {"detected": False},
+        }
+
+    @staticmethod
+    def forecast_for_stability(yes: float, price_distance_pct: float = 0.20) -> dict[str, object]:
+        side = "YES" if yes >= 0.5 else "NO"
+        contract = {
+            "ticker": "KXBTC15M-TEST-15",
+            "eventTicker": "KXBTC15M-TEST",
+            "strikeLabel": "Target Price: $100.00",
+            "strike": 100.0,
+            "seriesTicker": "KXBTC15M",
+            "closeTime": datetime.fromtimestamp(int(time.time()) + 600, timezone.utc).isoformat(),
+        }
+        return {
+            "horizonMinutes": 15,
+            "eventOutcome": {
+                "yesProbability": yes,
+                "noProbability": 1.0 - yes,
+                "predictedSide": side,
+            },
+            "yesProbability": yes,
+            "noProbability": 1.0 - yes,
+            "predictedYes": yes,
+            "currentYes": yes,
+            "contract": contract,
+            "selectedContract": contract,
+            "contractPricing": {"priceDistancePct": price_distance_pct},
+            "betSignal": {"action": "PASS", "side": side, "decisionLabel": "SKIP TRADE"},
         }
 
     @staticmethod
